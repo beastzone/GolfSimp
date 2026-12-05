@@ -24,6 +24,34 @@
     ['Fescue', C.fescue, C.fescueTuft], ['Water', C.water, C.waterEdge], ['Rough', C.rough, C.roughEdge], ['Woods', C.woods, C.woodsEdge],
   ];
 
+  // Bright edge colours that stay readable on top of aerial imagery.
+  Rn.OUTLINE = {
+    fairway: '#b6ff5c', green: '#3dffd0', tee: '#ffffff', bunker: '#ffe14d', water: '#4fc3ff', fescue: '#ffa94d',
+    woods: '#ff6bd5', rough: '#d8ffb0', range: '#d8ffb0', building: '#ff5252', creek: '#4fc3ff', cartpath: '#e6e6e6',
+    bridge: '#e6e6e6', treerow: '#ff6bd5', hole: '#ffffff',
+  };
+  Rn.OUTLINE_LEGEND = [['Fairway', 'fairway'], ['Green', 'green'], ['Tee', 'tee'], ['Bunker', 'bunker'], ['Water', 'water'],
+    ['Fescue', 'fescue'], ['Woods', 'woods'], ['Hole line', 'hole']];
+  const OUT_ORDER = ['woods', 'fescue', 'rough', 'range', 'water', 'fairway', 'tee', 'green', 'bunker', 'building'];
+
+  /** Thin, constant-width outlines of the mapped data (unsmoothed), for
+   * checking it against the satellite image underneath. */
+  function outlinesSVG(feats, holes, boundary) {
+    const ve = 'vector-effect="non-scaling-stroke" stroke-linejoin="round" stroke-linecap="round"';
+    const o = [];
+    const twice = (d, col, extra, f) => {
+      const id = f ? ` data-f="${f.i}"` : '';
+      o.push(`<path${id} d="${d}" fill="none" stroke="#000" stroke-opacity=".55" stroke-width="4" ${extra || ''} ${ve}/>`);
+      o.push(`<path${id} d="${d}" fill="${f && f.rings ? col : 'none'}" fill-opacity=".1" stroke="${col}" stroke-width="2" ${extra || ''} ${ve} fill-rule="evenodd"/>`);
+    };
+    if (boundary) twice(ringsD(boundary), '#ffffff', 'stroke-dasharray="10 7"');
+    OUT_ORDER.forEach((k) => feats.filter((f) => f.kind === k && f.rings).forEach((f) => twice(ringsD(f.rings), Rn.OUTLINE[k], '', f)));
+    feats.filter((f) => f.coords && Rn.OUTLINE[f.kind]).forEach((f) =>
+      twice(lineD(f.coords), Rn.OUTLINE[f.kind], f.kind === 'cartpath' ? 'stroke-dasharray="5 4"' : '', f));
+    (holes || []).forEach((h) => twice(lineD(h.L), Rn.OUTLINE.hole, 'stroke-dasharray="7 5"'));
+    return o.join('');
+  }
+
   /** Project a course once per render. */
   function prepare(course, smooth) {
     const P = G.projection(course.center[1], course.center[0]);
@@ -123,16 +151,19 @@
       outlineStroke = 110;
     }
 
-    const blend = opt.satellite ? opt.blend : 0;
-    const vecOpacity = opt.satellite ? Math.max(0.12, 1 - blend) : 1;
+    const overlay = opt.satellite ? (opt.overlay || 'blend') : 'none';
+    const vecOpacity = overlay === 'blend' ? Math.max(0.12, 1 - opt.blend) : 1;
     const out = [];
     out.push(`<defs>${patterns('c-', ps)}
 <clipPath id="c-clip"><path d="${outlineD}" clip-rule="evenodd"/></clipPath>
 <filter id="c-shadow" x="-5%" y="-5%" width="110%" height="110%"><feDropShadow dx="0" dy="${f1(3 * ps)}" stdDeviation="${f1(4 * ps)}" flood-color="#000" flood-opacity=".25"/></filter>
+<clipPath id="c-swipe" clipPathUnits="userSpaceOnUse"><rect class="swipe-rect" x="${f1(vb[0] - ext * 20)}" y="${f1(vb[1] - ext * 20)}" width="${f1(ext * 20 + vb[2] / 2)}" height="${f1(ext * 40)}"/></clipPath>
 </defs>`);
     out.push(`<rect x="${f1(vb[0] - ext)}" y="${f1(vb[1] - ext)}" width="${f1(vb[2] + 2 * ext)}" height="${f1(vb[3] + 2 * ext)}" fill="${C.bg}"/>`);
     if (opt.satellite) out.push('<g class="sat" id="c-sat-tiles"></g>');
-    out.push(`<g opacity="${f1(vecOpacity * 100) / 100}">`);
+    if (overlay === 'outlines') out.push('<g>' + outlinesSVG(feats, holes, boundary));
+    else out.push(`<g opacity="${f1(vecOpacity * 100) / 100}"${overlay === 'swipe' ? ' clip-path="url(#c-swipe)"' : ''}>`);
+    if (overlay !== 'outlines') {
     out.push(`<path d="${outlineD}" fill="url(#c-woods)" fill-rule="evenodd" stroke="url(#c-woods)" stroke-width="${outlineStroke}" stroke-linejoin="round" filter="url(#c-shadow)"/>`);
     if (outlineStroke === 0) out.push(`<path d="${outlineD}" fill="none" stroke="${C.woodsEdge}" stroke-width="${f1(2 * ps)}"/>`);
 
@@ -159,6 +190,7 @@
     out.push(pathList(polys('bunker'), `fill="${C.bunker}" stroke="${C.bunkerEdge}" stroke-width="${f1(1 * ps)}"`));
     out.push(lines(by('cartpath').concat(by('bridge')), `fill="none" stroke="${C.path}" stroke-opacity=".75" stroke-width="${f1(Math.max(2, 1.6 * ps))}" stroke-linecap="round" stroke-linejoin="round"`));
     out.push(pathList(polys('building'), `fill="${C.building}" stroke="#7d121a" stroke-width="${f1(0.8 * ps)}"`));
+    }
     out.push('</g>');
 
     // Hole badges and point-of-interest labels.
@@ -290,6 +322,7 @@
   <rect width="6" height="5" fill="${H.fescue}"/><path d="M1 3.5l.6-1.2.6 1.2M4 5l.6-1.2.6 1.2" stroke="#7d7440" stroke-width=".35" fill="none"/></pattern>
 <pattern id="h-woods" patternUnits="userSpaceOnUse" width="9" height="9">
   <rect width="9" height="9" fill="${H.woods}"/><circle cx="3" cy="3" r="2.2" fill="#356a2c"/><circle cx="7" cy="7.5" r="2" fill="#2f6127"/></pattern>
+<clipPath id="h-swipe" clipPathUnits="userSpaceOnUse"><rect class="swipe-rect" x="${f1(vb[0] - vb[2] * 5)}" y="${f1(vb[1] - vb[3] * 5)}" width="${f1(vb[2] * 5.5)}" height="${f1(vb[3] * 11)}"/></clipPath>
 <linearGradient id="h-cone" x1="0" y1="1" x2="0" y2="0"><stop offset="0" stop-color="#fff" stop-opacity=".75"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></linearGradient>
 <filter id="h-shadow" x="-20%" y="-10%" width="140%" height="120%"><feDropShadow dx="${f1(3 * sw)}" dy="${f1(6 * sw)}" stdDeviation="${f1(7 * sw)}" flood-color="#000" flood-opacity=".35"/></filter>
 <symbol id="h-tree" viewBox="-1.6 -1.6 3.2 3.2" overflow="visible">
@@ -300,10 +333,23 @@
 </defs>`);
 
     const satellite = !!opt.satellite;
-    const vecOpacity = satellite ? Math.max(0.1, 1 - opt.blend) : 1;
-    out.push(`<g transform="rotate(${f1(rotDeg)} ${f1(tee[0])} ${f1(tee[1])})">`);
+    const overlay = satellite ? (opt.overlay || 'blend') : 'none';
+    const vecOpacity = overlay === 'blend' ? Math.max(0.1, 1 - opt.blend) : 1;
+    const rotG = `<g transform="rotate(${f1(rotDeg)} ${f1(tee[0])} ${f1(tee[1])})">`;
+    out.push(rotG);
     out.push(`<path d="${ringD(perim)}" fill="${H.rough}" filter="url(#h-shadow)"/>`);
     if (satellite) out.push(`<g clip-path="url(#h-clip)">${Rn.tiles(prep.P, pbb, mpp / 1.5)}</g>`);
+    out.push('</g>');
+    // Everything below is what the swipe divider reveals or hides.
+    out.push(overlay === 'swipe' ? '<g clip-path="url(#h-swipe)">' : '<g>');
+    out.push(rotG);
+    const creeks = vis.filter((f) => f.kind === 'creek' && f.coords);
+    const paths = vis.filter((f) => (f.kind === 'cartpath' || f.kind === 'bridge') && f.coords);
+    if (overlay === 'outlines') {
+      out.push(`<g clip-path="url(#h-clip)">${outlinesSVG(vis, [], null)}</g>`);
+      out.push(`<path d="${ringD(perim)}" fill="none" stroke="#fff" stroke-opacity=".7" stroke-width="1.5" stroke-dasharray="4 4" vector-effect="non-scaling-stroke"/>`);
+    } else {
+    if (overlay === 'swipe') out.push(`<path d="${ringD(perim)}" fill="${H.rough}"/>`);
     out.push(`<g clip-path="url(#h-clip)" opacity="${f1(vecOpacity * 100) / 100}">`);
     out.push(`<path d="${ringD(perim)}" fill="url(#h-rough)"/>`);
     out.push(pathList(by('woods'), `fill="url(#h-woods)"`));
@@ -311,7 +357,6 @@
     out.push(pathList(by('range'), `fill="#4f8d3f"`));
     out.push(pathList(by('fescue'), `fill="url(#h-fescue)"`));
     out.push(pathList(by('water'), `fill="${H.water}" stroke="${H.waterEdge}" stroke-width="${f1(1.5 * sw)}" fill-rule="evenodd"`));
-    const creeks = vis.filter((f) => f.kind === 'creek' && f.coords);
     out.push(lines(creeks, `fill="none" stroke="${H.waterEdge}" stroke-width="${f1(Math.max(3, 4 * sw))}" stroke-linecap="round" stroke-linejoin="round"`));
     out.push(lines(creeks, `fill="none" stroke="${H.water}" stroke-width="${f1(Math.max(2, 2.6 * sw))}" stroke-linecap="round" stroke-linejoin="round"`));
     out.push(pathList(by('fairway'), `fill="url(#h-stripes)" stroke="${H.line}" stroke-opacity=".85" stroke-width="${f1(1.3 * sw)}" fill-rule="evenodd"`));
@@ -319,13 +364,13 @@
     out.push(pathList(by('green'), `fill="url(#h-gstripes)" stroke="${H.collar}" stroke-width="${f1(3.5 * sw)}"`));
     out.push(pathList(by('green'), `fill="none" stroke="${H.line}" stroke-opacity=".9" stroke-width="${f1(1.3 * sw)}"`));
     out.push(pathList(by('bunker'), `fill="url(#h-sand)" stroke="${H.sandEdge}" stroke-width="${f1(1.3 * sw)}"`));
-    const paths = vis.filter((f) => (f.kind === 'cartpath' || f.kind === 'bridge') && f.coords);
     out.push(lines(paths, `fill="none" stroke="${H.pathEdge}" stroke-width="${f1(Math.max(3.2, 4.5 * sw))}" stroke-linecap="round" stroke-linejoin="round"`));
     out.push(lines(paths, `fill="none" stroke="${H.path}" stroke-width="${f1(Math.max(2.2, 3 * sw))}" stroke-linecap="round" stroke-linejoin="round"`));
     out.push(lines(vis.filter((f) => f.kind === 'bridge' && f.coords), `fill="none" stroke="#6b4a2f" stroke-width="${f1(Math.max(3, 4 * sw))}"`));
     out.push(pathList(by('building'), `fill="${H.building}"`));
     out.push('</g>');
     out.push(`<path d="${ringD(perim)}" fill="none" stroke="#24501f" stroke-width="${f1(1.2 * sw)}" opacity=".6"/>`);
+    }
     out.push('</g>');
 
     // ----- unrotated overlay (trees, aim line, markers, callouts)
@@ -333,7 +378,7 @@
     const blockers = vis.filter((f) => f.rings && /^(fairway|green|tee|bunker|water)$/.test(f.kind));
     const blocked = (p, m) => blockers.some((f) => G.pipRings(p, f.rings) || (m && f.c && G.dist(p, f.c) < m && f.kind !== 'fairway'));
     const trees = [];
-    if (opt.trees !== false) {
+    if (opt.trees !== false && overlay !== 'outlines') {
       // Edge trees around the perimeter.
       const ringL = G.length(perim.concat([perim[0]]));
       const closedPerim = perim.concat([perim[0]]);
@@ -370,7 +415,7 @@
     const rPin = rot(ctx.pin);
     const coneL = Math.min(70, L * 0.25);
     const coneW = Math.tan(0.2) * coneL;
-    out.push(`<path d="M${f1(rTee[0])} ${f1(rTee[1])}L${f1(rTee[0] - coneW)} ${f1(rTee[1] - coneL)}L${f1(rTee[0] + coneW)} ${f1(rTee[1] - coneL)}Z" fill="url(#h-cone)"/>`);
+    if (overlay !== 'outlines') out.push(`<path d="M${f1(rTee[0])} ${f1(rTee[1])}L${f1(rTee[0] - coneW)} ${f1(rTee[1] - coneL)}L${f1(rTee[0] + coneW)} ${f1(rTee[1] - coneL)}Z" fill="url(#h-cone)"/>`);
     const aim = rPath.slice(0, -1).concat([rPin]);
     out.push(`<path d="${lineD(aim)}" fill="none" stroke="#fff" stroke-width="${f1(1.6 * sw)}" stroke-linejoin="round" opacity=".95"/>`);
     if (opt.yardages !== false) {
@@ -392,6 +437,7 @@
     out.push(`<g class="flag"><ellipse cx="${f1(rPin[0])}" cy="${f1(rPin[1])}" rx="${f1(3 * sw)}" ry="${f1(1.6 * sw)}" fill="#1b2a1b"/>
 <line x1="${f1(rPin[0])}" y1="${f1(rPin[1])}" x2="${f1(rPin[0])}" y2="${f1(rPin[1] - poleH)}" stroke="#fff" stroke-width="${f1(1.8 * sw)}"/>
 <path d="M${f1(rPin[0])} ${f1(rPin[1] - poleH)}l${f1(17 * sw)} ${f1(5 * sw)}l${f1(-17 * sw)} ${f1(5.5 * sw)}Z" fill="#e3262f"/></g>`);
+    out.push('</g>');
 
     // ----- callouts
     const info = { polygons: {}, lines: {}, points: {} };

@@ -12,6 +12,7 @@
     vb: null, courseDirty: true, holeDirty: true, prep: null,
     tool: 'select', draft: [], selected: null, vertex: null,
     history: [], editCourse: false, editHole: false, holeGeo: null, selLayer: null,
+    detect: null, mapOutlines: false, swipe: { course: 0.5, hole: 0.5 }, prepSmooth: true,
   };
 
   // ----------------------------------------------------------- status
@@ -176,6 +177,7 @@
     idx.forEach((i) => {
       const f = c.features[i];
       const st = Object.assign({ weight: 1.5, fillOpacity: 0.55, opacity: 0.95 }, KIND_STYLE[f.kind] || { color: '#fff' });
+      if (state.mapOutlines) Object.assign(st, { fillOpacity: 0.06, weight: 2, color: Rn.OUTLINE[f.kind] || st.color, fillColor: Rn.OUTLINE[f.kind] || st.color });
       if (isSel('features', i)) Object.assign(st, { color: '#00c8e8', weight: 4 });
       let layer;
       if (f.type === 'polygon') layer = L.polygon(f.rings.map((r) => r.map(ll)), st);
@@ -421,7 +423,8 @@
     state.tool = t;
     state.draft = [];
     $$('.tool').forEach((b) => b.classList.toggle('active', b.dataset.tool === t));
-    $('#draw-actions').hidden = t === 'select' || toolKind(t) === 'point';
+    $('#draw-actions').hidden = t === 'select' || toolKind(t) === 'point' || t === 'detect';
+    clearDetect();
     if (map) {
       $('#map').classList.toggle('drawing', t !== 'select');
       if (t === 'select') map.doubleClickZoom.enable(); else map.doubleClickZoom.disable();
@@ -447,6 +450,7 @@
     ensureCourse(e.latlng);
     const p = [e.latlng.lng, e.latlng.lat];
     const kind = toolKind(t);
+    if (t === 'detect') { runDetect(e.latlng); return; }
     if (kind === 'point') {
       pushHistory();
       if (t === 'tree') state.course.features.push({ id: 'u' + Date.now(), kind: 'tree', type: 'point', coord: p, tags: { natural: 'tree' } });
@@ -511,6 +515,71 @@
     state.draft = [];
     drawDraft();
     changed();
+  }
+
+  // ----------------------------------------------------------- auto-detect
+  let detectRun = 0;
+  async function runDetect(latlng) {
+    const kind = $('#detect-kind').value;
+    const run = ++detectRun;
+    state.detect = { seed: latlng, kind, result: null, busy: true };
+    showDetect();
+    status(`Reading the satellite image around that ${kind}…`, 'busy');
+    try {
+      const r = await Detect.run(latlng.lat, latlng.lng, kind, +$('#detect-tol').value);
+      if (run !== detectRun || !state.detect) return;
+      state.detect.result = r;
+      state.detect.busy = false;
+      status('');
+    } catch (e) {
+      if (run !== detectRun) return;
+      console.warn(e);
+      state.detect = null;
+      status(e.message || String(e), 'error');
+    }
+    showDetect();
+  }
+
+  function clearDetect() {
+    detectRun++;
+    state.detect = null;
+    showDetect();
+  }
+
+  function showDetect() {
+    const box = $('#detect-result');
+    const d = state.detect;
+    if (draftLayer && state.tool === 'detect') draftLayer.clearLayers();
+    if (!d) { box.hidden = true; return; }
+    box.hidden = false;
+    const ll = (p) => [p[1], p[0]];
+    if (draftLayer) {
+      L.circleMarker([d.seed.lat, d.seed.lng], { radius: 5, color: '#fff', weight: 2, fillColor: '#e3262f', fillOpacity: 1 }).addTo(draftLayer);
+      if (d.result) {
+        L.polygon(d.result.ring.map(ll), { color: '#00c8e8', weight: 2.5, dashArray: '6 4', fillColor: (KIND_STYLE[d.kind] || {}).fillColor || '#fff', fillOpacity: 0.35 }).addTo(draftLayer);
+      }
+    }
+    if (d.busy) { box.innerHTML = '<b>Detecting…</b>'; return; }
+    const r = d.result;
+    box.innerHTML = `<b></b><div class="hint"></div><div class="row wrap"><button class="btn primary" id="det-accept">Add ${d.kind}</button><button class="btn" id="det-retry">Try again</button><button class="btn" id="det-discard">Discard</button></div>`;
+    box.firstChild.textContent = `Found a ${d.kind} of about ${r.areaM2.toLocaleString()} m²`;
+    box.children[1].textContent = r.leaked
+      ? 'It spilled into the surroundings. Lower the sensitivity, or tap nearer the middle.'
+      : 'Check the dashed outline against the image. Adjust the sensitivity to grow or shrink it, then add it.';
+    $('#det-accept').onclick = acceptDetect;
+    $('#det-retry').onclick = () => runDetect(d.seed);
+    $('#det-discard').onclick = clearDetect;
+  }
+
+  function acceptDetect() {
+    const d = state.detect;
+    if (!d || !d.result) return;
+    pushHistory();
+    state.course.features.push({ id: 'u' + Date.now(), kind: d.kind, type: 'polygon', rings: [d.result.ring],
+      tags: Object.assign(S.kindToTags(d.kind), { source: 'GolfSimp auto-detect (Esri World Imagery)' }) });
+    clearDetect();
+    changed();
+    status(`Added the ${d.kind}. Tap another, or use Select to fine-tune it.`);
   }
 
   function pick(e, coll, idx) {
@@ -580,7 +649,8 @@
     if (!c) { svg.innerHTML = ''; return; }
     renderStats();
     if (state.courseDirty) {
-      const r = Rn.course(c, { smooth: $('#c-smooth').checked, satellite: $('#c-sat').checked, blend: +$('#c-blend').value });
+      const sat = $('#c-sat').checked, mode = $('#c-mode').value;
+      const r = Rn.course(c, { smooth: $('#c-smooth').checked && !(sat && mode === 'outlines'), satellite: sat, overlay: mode, blend: +$('#c-blend').value });
       svg.innerHTML = r.svg;
       state.coursePrep = r.prep;
       state.courseVB0 = r.viewBox;
@@ -603,6 +673,60 @@
   function applyVB() {
     const v = state.vb;
     if (v) $('#course-svg').setAttribute('viewBox', v.map((x) => x.toFixed(1)).join(' '));
+    updateSwipe('course');
+  }
+
+  // ----------------------------------------------------------- overlays
+  function overlayOn(which) {
+    return $(which === 'course' ? '#c-sat' : '#h-sat').checked && $(which === 'course' ? '#c-mode' : '#h-mode').value === 'swipe';
+  }
+  /** Position the swipe divider and the clip that reveals the illustration
+   * to its left (satellite to its right). */
+  function updateSwipe(which) {
+    const svg = $(which === 'course' ? '#course-svg' : '#hole-svg');
+    const handle = $(which === 'course' ? '#c-swipe-handle' : '#h-swipe-handle');
+    const on = overlayOn(which);
+    handle.hidden = !on;
+    if (!on || !svg.getScreenCTM()) return;
+    const frac = state.swipe[which];
+    handle.style.left = (frac * 100).toFixed(2) + '%';
+    const r = svg.getBoundingClientRect();
+    const rect = svg.querySelector('.swipe-rect');
+    if (!rect || !r.width) return;
+    const x = svgPt(svg, r.left + r.width * frac, r.top + r.height / 2)[0];
+    const big = 1e7;
+    rect.setAttribute('x', x - big); rect.setAttribute('width', big);
+    rect.setAttribute('y', -big); rect.setAttribute('height', 2 * big);
+  }
+  function setupSwipe(which) {
+    const handle = $(which === 'course' ? '#c-swipe-handle' : '#h-swipe-handle');
+    const svg = $(which === 'course' ? '#course-svg' : '#hole-svg');
+    let active = null;
+    handle.addEventListener('pointerdown', (e) => {
+      e.preventDefault(); e.stopPropagation();
+      active = e.pointerId;
+      handle.setPointerCapture(e.pointerId);
+    });
+    handle.addEventListener('pointermove', (e) => {
+      if (active !== e.pointerId) return;
+      const r = svg.getBoundingClientRect();
+      state.swipe[which] = Math.max(0.01, Math.min(0.99, (e.clientX - r.left) / r.width));
+      updateSwipe(which);
+    });
+    const end = (e) => { if (active === e.pointerId) active = null; };
+    handle.addEventListener('pointerup', end);
+    handle.addEventListener('pointercancel', end);
+  }
+  function syncOverlayControls() {
+    [['c', 'course'], ['h', 'hole']].forEach(([p]) => {
+      const sat = $(`#${p}-sat`).checked;
+      $(`#${p}-mode`).hidden = !sat;
+      $(`#${p}-blend`).hidden = !sat || $(`#${p}-mode`).value !== 'blend';
+    });
+    const outl = $('#c-sat').checked && $('#c-mode').value === 'outlines';
+    $('#legend').innerHTML = outl
+      ? Rn.OUTLINE_LEGEND.map(([n, k]) => `<span><i class="ol" style="border-color:${Rn.OUTLINE[k]}"></i>${n}</span>`).join('') + '<span class="hint">Outlines show the mapped data as-is, over Esri imagery</span>'
+      : Rn.LEGEND.map(([n, fill, edge]) => `<span><i style="background:${fill};border-color:${edge}"></i>${n}</span>`).join('');
   }
 
   let tileTimer = null;
@@ -798,17 +922,20 @@
     }
     card.hidden = false; empty.hidden = true;
     const svg = $('#hole-svg');
-    if (!state.prep) state.prep = Rn.prepare(c, true);
+    const hSat = $('#h-sat').checked, hMode = $('#h-mode').value;
+    const wantSmooth = !(hSat && hMode === 'outlines');
+    if (!state.prep || state.prepSmooth !== wantSmooth) { state.prep = Rn.prepare(c, wantSmooth); state.prepSmooth = wantSmooth; }
     const r = Rn.hole(c, state.holeIdx, {
       prep: state.prep, pxHeight: svg.clientHeight || 760,
       labels: $('#h-labels').checked, yardages: $('#h-yards').checked,
-      satellite: $('#h-sat').checked, blend: +$('#h-blend').value,
+      satellite: hSat, overlay: hMode, blend: +$('#h-blend').value,
       calloutOffsets: c.layout && c.layout.callouts && c.layout.callouts[c.holes[state.holeIdx].ref],
     });
     state.holeGeo = r ? r.geo : null;
     if (!r) { svg.innerHTML = ''; return; }
     svg.setAttribute('viewBox', r.viewBox.map((x) => x.toFixed(1)).join(' '));
     svg.innerHTML = r.svg;
+    updateSwipe('hole');
     renderHoleInfo(r.info);
     state.holeDirty = false;
   }
@@ -964,12 +1091,18 @@
       } catch (e) { status(e.message, 'error'); }
     };
 
-    ['#c-smooth', '#c-sat', '#c-blend'].forEach((s) => $(s).addEventListener('input', () => { state.courseDirty = true; renderCourse(); }));
+    ['#c-smooth', '#c-sat', '#c-blend', '#c-mode'].forEach((s) => $(s).addEventListener('input', () => { syncOverlayControls(); state.courseDirty = true; renderCourse(); }));
     $('#c-fit').onclick = () => { state.vb = state.courseVB0 ? state.courseVB0.slice() : null; applyVB(); refreshTiles(); };
     $('#c-svg').onclick = () => exportSVG($('#course-svg'), slug());
     $('#c-png').onclick = () => exportPNG($('#course-svg'), slug());
 
-    ['#h-labels', '#h-yards', '#h-sat', '#h-blend'].forEach((s) => $(s).addEventListener('input', renderHole));
+    ['#h-labels', '#h-yards', '#h-sat', '#h-blend', '#h-mode'].forEach((s) => $(s).addEventListener('input', () => { syncOverlayControls(); renderHole(); }));
+    setupSwipe('course');
+    setupSwipe('hole');
+    $('#map-outlines').addEventListener('change', (e) => { state.mapOutlines = e.target.checked; drawMapCourse(); });
+    ['#detect-kind', '#detect-tol'].forEach((s) => $(s).addEventListener('change', () => {
+      if (state.detect && state.detect.seed && !state.detect.busy) runDetect(state.detect.seed);
+    }));
     const step = (d) => { const n = state.course ? state.course.holes.length : 0; if (!n) return; state.holeIdx = (state.holeIdx + d + n) % n; renderHole(); };
     $('#h-prev').onclick = () => step(-1);
     $('#h-next').onclick = () => step(1);
@@ -984,9 +1117,9 @@
       if (state.view === 'map' && e.key === 'Escape') { state.draft = []; drawDraft(); }
     });
     let rt = null;
-    window.addEventListener('resize', () => { clearTimeout(rt); rt = setTimeout(() => { if (state.view === 'hole') renderHole(); if (state.view === 'course') refreshTiles(); }, 200); });
+    window.addEventListener('resize', () => { clearTimeout(rt); rt = setTimeout(() => { if (state.view === 'hole') renderHole(); if (state.view === 'course') { refreshTiles(); updateSwipe('course'); } }, 200); });
 
-    $('#legend').innerHTML = Rn.LEGEND.map(([n, fill, edge]) => `<span><i style="background:${fill};border-color:${edge}"></i>${n}</span>`).join('');
+    syncOverlayControls();
   }
 
   function init() {

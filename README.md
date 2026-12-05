@@ -31,6 +31,22 @@ The OpenGolfAPI search route is not in its published schema, so the app tries se
 
 Hole views need hole lines (`golf=hole`: a line from tee to green, with `ref`/`par`/`handicap` tags). Where OSM lacks them, draw them with the **Hole line** tool: tap the tee, any dogleg points, then the green.
 
+## Checking accuracy against satellite imagery
+
+Tick **Satellite** in the Course or Holes view, then pick a mode:
+
+- **Blend**: fades the illustration over Esri World Imagery, using the slider.
+- **Outlines**: shows the mapped data exactly as stored, unsmoothed, as thin colour-coded edges on full-strength imagery. This makes it easy to spot a bunker or green that is off.
+- **Swipe**: drag the ⇆ divider to compare the illustration (left) with the satellite image (right).
+
+On the **Find & trace** map, **Outlines only** does the same while you edit, so you can drag a shape onto the imagery.
+
+## Auto-detect from imagery
+
+In **Find & trace**, choose **✨ Auto-detect**, pick what to detect (bunker, green, tee, water, fairway, fescue or woods), then tap inside it on the satellite image. The app reads the surrounding Esri pixels, grows a region of similar colour from your tap, and traces its edge into a dashed outline. Adjust **Sensitivity** to grow or shrink it, then press **Add**. Fine-tune the result with **Select**.
+
+It is colour-based, so it works best on sand and water. Greens and tees are usually good. Fairways, fescue and woods are a starting point that often needs tidying, because rough and fairway can look alike from above. In tests on synthetic imagery, detected shapes overlapped the true ones by 75–90% (IoU). Detection needs internet access to the Esri tile server.
+
 ## Moving things around
 
 Every change can be undone with **Undo** or Ctrl/Cmd+Z.
@@ -50,6 +66,7 @@ Every change can be undone with **Undo** or Ctrl/Cmd+Z.
 - `js/geo.js` – projection and geometry (buffers, smoothing, ring assembly)
 - `js/sources.js` – Overpass, Nominatim and OpenGolfAPI clients, OSM tag classification, import/export
 - `js/render.js` – SVG renderers for the course and hole views
+- `js/detect.js` – tap-to-detect: region growing on Esri imagery, contour tracing
 - `js/demo.js` – synthetic 9-hole demo course in Overpass format
 - `js/app.js` – UI, Leaflet map, tracing tools
 

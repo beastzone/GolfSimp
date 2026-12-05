@@ -55,6 +55,20 @@
             <button class="tool" data-tool="tree" data-kind="point" style="--sw:#2c5a24">Tree</button>
             <button class="tool" data-tool="label" data-kind="point">Label</button>
           </div>
+          <div class="detect-box">
+            <div class="row wrap">
+              <button class="tool tool-detect" data-tool="detect" data-kind="detect">✨ Auto-detect</button>
+              <select id="detect-kind" aria-label="What to detect">
+                <option value="bunker">Bunker</option><option value="green">Green</option><option value="tee">Tee</option>
+                <option value="water">Water</option><option value="fairway">Fairway</option><option value="fescue">Fescue</option>
+                <option value="woods">Woods</option>
+              </select>
+            </div>
+            <label class="field">Sensitivity <span class="hint">(strict ← → loose)</span><input type="range" id="detect-tol" min="1" max="10" step="1" value="5"></label>
+            <p class="hint">Tap inside a feature on the satellite image to trace it. Works best on sand and water; fairways and woods usually need tidying with Select.</p>
+            <div id="detect-result" class="selection" hidden></div>
+          </div>
+          <label class="check"><input type="checkbox" id="map-outlines"> Outlines only (compare with imagery)</label>
           <div class="row wrap" id="draw-actions" hidden>
             <button class="btn primary" id="btn-finish">Finish</button>
             <button class="btn" id="btn-undo">Undo point</button>
@@ -105,13 +119,15 @@
         <button class="btn btn-undo" disabled>Undo</button>
         <label class="check"><input type="checkbox" id="c-smooth" checked> Smooth</label>
         <label class="check"><input type="checkbox" id="c-sat"> Satellite</label>
-        <input type="range" id="c-blend" min="0" max="1" step="0.05" value="0.55" title="Satellite blend">
+        <select id="c-mode" aria-label="Satellite overlay mode" hidden><option value="blend">Blend</option><option value="outlines">Outlines</option><option value="swipe">Swipe</option></select>
+        <input type="range" id="c-blend" min="0" max="1" step="0.05" value="0.55" title="Satellite blend" hidden>
         <button class="btn" id="c-fit">Fit</button>
         <button class="btn" id="c-svg">SVG</button>
         <button class="btn" id="c-png">PNG</button>
       </div>
       <div class="canvas-wrap course-canvas">
         <svg id="course-svg" xmlns="http://www.w3.org/2000/svg" preserveAspectRatio="xMidYMid meet"></svg>
+        <div class="swipe" id="c-swipe-handle" hidden><span>⇆</span></div>
         <div class="empty" id="course-empty">Load a course from <b>Find &amp; trace</b>, or try the demo.</div>
       </div>
       <div class="legend" id="legend"></div>
@@ -130,7 +146,8 @@
         <label class="check"><input type="checkbox" id="h-labels" checked> Labels</label>
         <label class="check"><input type="checkbox" id="h-yards" checked> Yardages</label>
         <label class="check"><input type="checkbox" id="h-sat"> Satellite</label>
-        <input type="range" id="h-blend" min="0" max="1" step="0.05" value="0.55" title="Satellite blend">
+        <select id="h-mode" aria-label="Satellite overlay mode" hidden><option value="blend">Blend</option><option value="outlines">Outlines</option><option value="swipe">Swipe</option></select>
+        <input type="range" id="h-blend" min="0" max="1" step="0.05" value="0.55" title="Satellite blend" hidden>
         <button class="btn" id="h-svg">SVG</button>
         <button class="btn" id="h-png">PNG</button>
       </div>
@@ -138,6 +155,7 @@
         <div class="hole-card">
           <div class="hole-graphic">
             <svg id="hole-svg" xmlns="http://www.w3.org/2000/svg" preserveAspectRatio="xMidYMid meet"></svg>
+            <div class="swipe" id="h-swipe-handle" hidden><span>⇆</span></div>
           </div>
           <div class="hole-info" id="hole-info"></div>
         </div>
@@ -159,6 +177,7 @@
   <script src="js/sources.js"></script>
   <script src="js/demo.js"></script>
   <script src="js/render.js"></script>
+  <script src="js/detect.js"></script>
   <script src="js/app.js"></script>
 </body>
 </html>
