@@ -174,8 +174,10 @@ select { border: 1px solid #00000030; border-radius: 8px; padding: 5px 8px; back
 @media (max-width: 820px) {
   .topbar { gap: 10px; padding: 8px 10px; }
   .course-title { display: none; }
+  /* Each view scrolls inside <main> so the footer never sits on top of it. */
+  .view.active { overflow-y: auto; -webkit-overflow-scrolling: touch; }
   #view-map { flex-direction: column; }
-  .sidebar { width: 100%; max-height: none; border-right: 0; order: 2; }
+  .sidebar { width: 100%; max-height: none; border-right: 0; order: 2; flex: none; overflow: visible; }
   .map-wrap { height: 52vh; flex: none; order: 1; }
   .hole-stage { padding: 12px; }
   .hole-card { grid-template-columns: 1fr; border-radius: 32px; }

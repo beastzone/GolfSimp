@@ -13,7 +13,12 @@
   const S = {};
 
   S.settings = {
-    overpass: ['https://overpass-api.de/api/interpreter', 'https://overpass.kumi.systems/api/interpreter'],
+    overpass: [
+      'https://overpass-api.de/api/interpreter',
+      'https://overpass.private.coffee/api/interpreter',
+      'https://maps.mail.ru/osm/tools/overpass/api/interpreter',
+      'https://overpass.kumi.systems/api/interpreter',
+    ],
     nominatim: 'https://nominatim.openstreetmap.org',
     ogaBase: 'https://api.opengolfapi.org',
     ogaKey: '',
@@ -235,20 +240,66 @@
     }
   };
 
-  async function overpass(query) {
-    let lastErr = null;
-    for (const url of S.settings.overpass) {
-      try {
-        const res = await fetch(url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-          body: 'data=' + encodeURIComponent(query),
-        });
-        if (!res.ok) throw new Error('Overpass ' + res.status + ' from ' + new URL(url).host);
-        return await res.json();
-      } catch (e) { lastErr = e; }
+  // Overpass servers sometimes answer with an XML/HTML error page (rate
+  // limits, timeouts, overload) instead of JSON, occasionally with status 200.
+  // Read the body as text, turn such pages into a readable message and move on
+  // to the next server; if every server was merely busy, try once more.
+  function overpassError(text, status) {
+    const t = String(text || '');
+    const m = t.match(/<strong[^>]*>\s*Error\s*<\/strong>\s*:?\s*([^<]+)/i) || t.match(/<remark>\s*([^<]+)/i);
+    let msg = (m ? m[1] : t.replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
+    if (/rate_limited|too many requests/i.test(msg) || status === 429) msg = 'too many requests (rate limited)';
+    else if (/timeout|timed out/i.test(msg) || status === 504) msg = 'timed out (server busy)';
+    else if (/out of memory/i.test(msg)) msg = 'query too large for the server';
+    else if (!msg) msg = 'HTTP ' + status;
+    return msg.slice(0, 120);
+  }
+  const BUSY = /rate limited|timed out|busy|HTTP 50\d/;
+
+  async function overpassOnce(url, query) {
+    const host = new URL(url).host;
+    const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = ctl && setTimeout(() => ctl.abort(), 120000);
+    let res, text;
+    try {
+      res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: 'data=' + encodeURIComponent(query),
+        signal: ctl ? ctl.signal : undefined,
+      });
+      text = await res.text();
+    } catch (e) {
+      throw new Error(host + ': ' + (e.name === 'AbortError' ? 'timed out (server busy)' : 'unreachable'));
+    } finally { if (timer) clearTimeout(timer); }
+    let json = null;
+    try { json = JSON.parse(text); } catch (e) { /* an error page */ }
+    if (!res.ok || !json || !Array.isArray(json.elements)) {
+      throw new Error(host + ': ' + overpassError(json ? json.remark : text, res.status));
     }
-    throw lastErr || new Error('Overpass unavailable');
+    // A runtime error with [out:json] still comes back as JSON, in "remark".
+    if (json.remark && /runtime error/i.test(json.remark) && !json.elements.length) {
+      throw new Error(host + ': ' + overpassError('<remark>' + json.remark + '</remark>', res.status));
+    }
+    return json;
+  }
+
+  async function overpass(query) {
+    const errs = [];
+    for (let pass = 0; pass < 2; pass++) {
+      for (const url of S.settings.overpass) {
+        try { return await overpassOnce(url, query); } catch (e) { errs.push(e.message); }
+      }
+      // Only worth a second round if the servers were just busy.
+      if (!errs.length || !errs.every((m) => BUSY.test(m))) break;
+      await new Promise((r) => setTimeout(r, 4000));
+    }
+    const uniq = [...new Set(errs)];
+    console.warn('Overpass failed:', uniq.join('; '));
+    const busy = uniq.every((m) => BUSY.test(m));
+    throw Object.assign(new Error(busy
+      ? "OpenStreetMap's servers are busy right now. Try again in a minute."
+      : "Couldn't reach OpenStreetMap's servers (" + uniq[0] + '). Try again in a minute.'), { overpassDown: true });
   }
   S.overpass = overpass;
 

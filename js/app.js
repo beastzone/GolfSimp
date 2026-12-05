@@ -25,12 +25,18 @@
     el.className = 'status' + (kind === 'error' ? ' error' : '');
     el.innerHTML = (kind === 'busy' ? '<span class="spin"></span>' : '') + '<span></span>';
     el.lastChild.textContent = msg;
-    if (kind !== 'busy') statusTimer = setTimeout(() => { el.hidden = true; }, kind === 'error' ? 7000 : 3000);
+    if (kind !== 'busy') statusTimer = setTimeout(() => { el.hidden = true; }, kind === 'error' ? Math.max(7000, msg.length * 70) : 3000);
   }
 
   // ----------------------------------------------------------- settings
   function loadSettings() {
-    try { Object.assign(S.settings, JSON.parse(localStorage.getItem(LS_SETTINGS) || '{}')); } catch (e) { /* ignore */ }
+    try {
+      const saved = JSON.parse(localStorage.getItem(LS_SETTINGS) || '{}');
+      // Settings saved before the server list grew: use the new defaults.
+      const OLD = ['https://overpass-api.de/api/interpreter', 'https://overpass.kumi.systems/api/interpreter'];
+      if (Array.isArray(saved.overpass) && (!saved.overpass.length || JSON.stringify(saved.overpass) === JSON.stringify(OLD))) delete saved.overpass;
+      Object.assign(S.settings, saved);
+    } catch (e) { /* ignore */ }
     $('#set-overpass').value = S.settings.overpass.join('\n');
     $('#set-oga-on').checked = !!S.settings.ogaEnabled;
     $('#set-oga-base').value = S.settings.ogaBase;
@@ -384,12 +390,17 @@
     };
     if (it.osm) {
       try { return await loadOsm(it.osm.type, it.osm.id, extra); } catch (e) {
+        // Servers down: searching nearby would fail the same way.
+        if (e.overpassDown) throw new Error('Couldn’t load the fairways and greens for ' + it.name + '. ' + e.message);
         if (it.osm.guess) { try { return await loadOsm('relation', it.osm.id, extra); } catch (e2) { /* fall through */ } }
       }
     }
     if (!it.center) throw new Error('This OpenGolfAPI record has no location or OSM id');
     status('Finding the course outline in OpenStreetMap…', 'busy');
-    const near = await S.courseNear(it.center[1], it.center[0], it.name);
+    let near;
+    try { near = await S.courseNear(it.center[1], it.center[0], it.name); } catch (e) {
+      throw new Error('Couldn’t load the fairways and greens for ' + it.name + '. ' + e.message);
+    }
     if (near) return loadOsm(near.type, near.id, extra);
     // No OSM course: start a traced course with the scorecard attached.
     const c = blankCourse(it.center, it.name);
