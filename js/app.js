@@ -10,7 +10,8 @@
   const state = {
     course: null, holeIdx: 0, view: 'map',
     vb: null, courseDirty: true, holeDirty: true, prep: null,
-    tool: 'select', draft: [], selected: null,
+    tool: 'select', draft: [], selected: null, vertex: null,
+    history: [], editCourse: false, editHole: false, holeGeo: null, selLayer: null,
   };
 
   // ----------------------------------------------------------- status
@@ -47,6 +48,8 @@
   function setCourse(c, opts) {
     opts = opts || {};
     state.course = c;
+    if (!opts.keepHistory) { state.history = []; state.selected = null; state.vertex = null; showSelection(); }
+    updateUndo();
     state.holeIdx = Math.min(state.holeIdx, Math.max(0, c.holes.length - 1));
     if (!opts.keepHole) state.holeIdx = 0;
     if (!opts.keepView) state.vb = null;
@@ -62,8 +65,53 @@
   function changed() {
     state.course.edited = true;
     S.finalize(state.course);
-    setCourse(state.course, { fit: false, keepHole: true, keepView: true });
+    setCourse(state.course, { fit: false, keepHole: true, keepView: true, keepHistory: true });
   }
+
+  // ----------------------------------------------------------- undo + moving
+  function pushHistory() {
+    if (!state.course) return;
+    state.history.push(JSON.stringify(state.course));
+    if (state.history.length > 80) state.history.shift();
+    updateUndo();
+  }
+  function undo() {
+    const snap = state.history.pop();
+    if (!snap) return status('Nothing to undo');
+    const sel = state.selected;
+    setCourse(JSON.parse(snap), { fit: false, keepHole: true, keepView: true, keepHistory: true });
+    const c = state.course;
+    state.selected = sel && (sel.coll === 'boundary' ? c.boundary : c[sel.coll] && c[sel.coll][sel.idx]) ? sel : null;
+    state.vertex = null;
+    showSelection();
+    drawMapCourse();
+    status('Undone');
+  }
+  function updateUndo() {
+    $$('.btn-undo').forEach((b) => { b.disabled = !state.history.length; });
+  }
+  const shift = (pts, d, P) => pts.map((p) => P.inv(G.add(P.fwd(p), d)));
+  /** Move a whole item by d metres (local projection P). */
+  function moveItem(coll, idx, d, P) {
+    const c = state.course;
+    if (coll === 'features') {
+      const f = c.features[idx];
+      if (f.rings) f.rings = f.rings.map((r) => shift(r, d, P));
+      else if (f.coords) f.coords = shift(f.coords, d, P);
+      else f.coord = shift([f.coord], d, P)[0];
+    } else if (coll === 'pois') {
+      c.pois[idx].coord = shift([c.pois[idx].coord], d, P)[0];
+      c.pois[idx].placed = true;
+    } else if (coll === 'holes') {
+      c.holes[idx].path = shift(c.holes[idx].path, d, P);
+    }
+  }
+  const svgPt = (svg, x, y) => {
+    const pt = svg.createSVGPoint();
+    pt.x = x; pt.y = y;
+    const q = pt.matrixTransform(svg.getScreenCTM().inverse());
+    return [q.x, q.y];
+  };
   function persist() {
     try { localStorage.setItem(LS_COURSE, JSON.stringify(state.course)); } catch (e) { /* quota: ignore */ }
   }
@@ -79,7 +127,7 @@
   }
 
   // ----------------------------------------------------------- map
-  let map = null, courseLayer = null, resultLayer = null, draftLayer = null;
+  let map = null, courseLayer = null, resultLayer = null, draftLayer = null, handleLayer = null;
   const KIND_STYLE = {
     fairway: { color: '#2a6a3a', fillColor: '#8dcb7b' }, green: { color: '#2a6a3a', fillColor: '#c9ebb8' },
     tee: { color: '#2a6a3a', fillColor: '#c9ebb8' }, bunker: { color: '#8b7547', fillColor: '#fbf8ea' },
@@ -105,20 +153,23 @@
     resultLayer = L.layerGroup().addTo(map);
     courseLayer = L.featureGroup().addTo(map);
     draftLayer = L.layerGroup().addTo(map);
+    handleLayer = L.layerGroup().addTo(map);
     map.on('click', onMapClick);
   }
 
   function drawMapCourse() {
     if (!map || !courseLayer) return;
     courseLayer.clearLayers();
+    state.selLayer = null;
     const c = state.course;
-    if (!c) return;
+    if (!c) { drawHandles(); return; }
     const ll = (p) => [p[1], p[0]];
     const sel = state.selected;
     const isSel = (coll, i) => sel && sel.coll === coll && sel.idx === i;
     if (c.boundary) {
-      L.polygon(c.boundary.map((r) => r.map(ll)), { color: '#fbf3d9', weight: 2, dashArray: '6 6', fill: false, interactive: true })
+      const b = L.polygon(c.boundary.map((r) => r.map(ll)), { color: isSel('boundary', 0) ? '#00c8e8' : '#fbf3d9', weight: isSel('boundary', 0) ? 4 : 2, dashArray: '6 6', fill: false, interactive: true })
         .on('click', (e) => pick(e, 'boundary', 0)).addTo(courseLayer);
+      if (isSel('boundary', 0)) state.selLayer = b;
     }
     const order = ['woods', 'rough', 'range', 'fescue', 'water', 'fairway', 'tee', 'green', 'bunker', 'building', 'creek', 'cartpath', 'bridge', 'treerow', 'tree', 'rock', 'pin'];
     const idx = c.features.map((f, i) => i).sort((a, b) => order.indexOf(c.features[a].kind) - order.indexOf(c.features[b].kind));
@@ -132,16 +183,108 @@
       else if (f.kind === 'tree' || f.kind === 'rock') layer = L.circleMarker(ll(f.coord), { radius: 3, color: isSel('features', i) ? '#00c8e8' : '#173016', weight: 1, fillColor: f.kind === 'tree' ? '#4b7c32' : '#999', fillOpacity: 0.9 });
       else return;
       layer.on('click', (e) => pick(e, 'features', i)).addTo(courseLayer);
+      if (isSel('features', i)) state.selLayer = layer;
     });
     c.holes.forEach((h, i) => {
-      L.polyline(h.path.map(ll), { color: isSel('holes', i) ? '#00c8e8' : '#ffffff', weight: isSel('holes', i) ? 5 : 2.5, dashArray: '8 6' })
+      const hl = L.polyline(h.path.map(ll), { color: isSel('holes', i) ? '#00c8e8' : '#ffffff', weight: isSel('holes', i) ? 5 : 2.5, dashArray: '8 6' })
         .bindTooltip(String(h.ref), { permanent: true, direction: 'center', className: 'hole-tip' })
         .on('click', (e) => pick(e, 'holes', i)).addTo(courseLayer);
+      if (isSel('holes', i)) state.selLayer = hl;
     });
     c.pois.forEach((p, i) => {
-      L.circleMarker(ll(p.coord), { radius: 5, color: '#16301e', fillColor: '#fbf3da', fillOpacity: 1, weight: 2 })
+      const pm = L.circleMarker(ll(p.coord), { radius: 5, color: isSel('pois', i) ? '#00c8e8' : '#16301e', fillColor: '#fbf3da', fillOpacity: 1, weight: 2 })
         .bindTooltip(p.label, { direction: 'top' })
         .on('click', (e) => pick(e, 'pois', i)).addTo(courseLayer);
+      if (isSel('pois', i)) state.selLayer = pm;
+    });
+    drawHandles();
+  }
+
+  /** What the current selection lets you edit on the map. */
+  function editTarget() {
+    const s = state.selected, c = state.course;
+    if (!s || !c) return null;
+    if (s.coll === 'features') {
+      const f = c.features[s.idx];
+      if (!f) return null;
+      if (f.type === 'polygon') return { rings: f.rings, closed: true };
+      if (f.type === 'line') return { rings: [f.coords], closed: false };
+      return { point: f };
+    }
+    if (s.coll === 'holes') return c.holes[s.idx] ? { rings: [c.holes[s.idx].path], closed: false } : null;
+    if (s.coll === 'boundary') return c.boundary ? { rings: c.boundary, closed: true } : null;
+    if (s.coll === 'pois') return c.pois[s.idx] ? { point: c.pois[s.idx], poi: true } : null;
+    return null;
+  }
+
+  function liveUpdate(t) {
+    const lay = state.selLayer;
+    if (!lay) return;
+    const ll = (p) => [p[1], p[0]];
+    if (t.point) lay.setLatLng(ll(t.point.coord));
+    else if (t.closed) lay.setLatLngs(t.rings.map((r) => r.map(ll)));
+    else lay.setLatLngs(t.rings[0].map(ll));
+  }
+
+  /** Drag handles for the selected item: white points reshape it, small
+   * dots between them add a point, the ✥ handle moves the whole thing. */
+  function drawHandles() {
+    if (!handleLayer) return;
+    handleLayer.clearLayers();
+    if (state.tool !== 'select') return;
+    const t = editTarget();
+    if (!t) return;
+    const ll = (p) => [p[1], p[0]];
+    const all = t.point ? [t.point.coord] : [].concat(...t.rings);
+    const b = G.bbox([all]);
+    const mover = L.marker(ll(t.point ? t.point.coord : [(b[0] + b[2]) / 2, (b[1] + b[3]) / 2]), {
+      draggable: true, zIndexOffset: 1000, title: 'Drag to move',
+      icon: L.divIcon({ className: 'h-move', html: '✥', iconSize: [30, 30] }),
+    }).addTo(handleLayer);
+    let start = null, orig = null;
+    mover.on('dragstart', () => {
+      pushHistory();
+      start = mover.getLatLng();
+      orig = JSON.parse(JSON.stringify(t.point ? t.point.coord : t.rings));
+    });
+    mover.on('drag', () => {
+      const now = mover.getLatLng();
+      const dx = now.lng - start.lng, dy = now.lat - start.lat;
+      if (t.point) t.point.coord = [orig[0] + dx, orig[1] + dy];
+      else t.rings.forEach((r, k) => r.forEach((_, i) => { r[i] = [orig[k][i][0] + dx, orig[k][i][1] + dy]; }));
+      liveUpdate(t);
+    });
+    mover.on('dragend', () => { if (t.poi) t.point.placed = true; changed(); });
+    if (t.point) return;
+
+    t.rings.forEach((r, k) => {
+      const n = t.closed ? r.length - 1 : r.length;
+      for (let i = 0; i < n; i++) {
+        const active = state.vertex && state.vertex.k === k && state.vertex.i === i;
+        const m = L.marker(ll(r[i]), {
+          draggable: true, zIndexOffset: 500,
+          icon: L.divIcon({ className: 'h-vertex' + (active ? ' active' : ''), iconSize: [14, 14] }),
+        }).addTo(handleLayer);
+        m.on('dragstart', pushHistory);
+        m.on('drag', () => {
+          const q = m.getLatLng();
+          r[i] = [q.lng, q.lat];
+          if (t.closed && i === 0) r[r.length - 1] = [q.lng, q.lat];
+          liveUpdate(t);
+        });
+        m.on('dragend', changed);
+        m.on('click', () => { state.vertex = { k, i }; drawHandles(); showSelection(); });
+        if (!t.closed && i === n - 1) continue;
+        const a = r[i], c2 = r[i + 1];
+        const mid = L.marker(ll([(a[0] + c2[0]) / 2, (a[1] + c2[1]) / 2]), {
+          draggable: true, zIndexOffset: 400, title: 'Drag or tap to add a point',
+          icon: L.divIcon({ className: 'h-mid', iconSize: [10, 10] }),
+        }).addTo(handleLayer);
+        mid.on('dragstart', () => { pushHistory(); const q = mid.getLatLng(); r.splice(i + 1, 0, [q.lng, q.lat]); });
+        mid.on('drag', () => { const q = mid.getLatLng(); r[i + 1] = [q.lng, q.lat]; liveUpdate(t); });
+        mid.on('dragend', changed);
+        mid.on('click', () => { pushHistory(); const q = mid.getLatLng(); r.splice(i + 1, 0, [q.lng, q.lat]); changed(); });
+      }
     });
   }
 
@@ -284,6 +427,7 @@
       if (t === 'select') map.doubleClickZoom.enable(); else map.doubleClickZoom.disable();
     }
     drawDraft();
+    drawHandles();
   }
   const toolKind = (t) => {
     const b = $(`.tool[data-tool="${t}"]`);
@@ -299,15 +443,16 @@
 
   function onMapClick(e) {
     const t = state.tool;
-    if (t === 'select') { state.selected = null; showSelection(); drawMapCourse(); return; }
+    if (t === 'select') { state.selected = null; state.vertex = null; showSelection(); drawMapCourse(); return; }
     ensureCourse(e.latlng);
     const p = [e.latlng.lng, e.latlng.lat];
     const kind = toolKind(t);
     if (kind === 'point') {
+      pushHistory();
       if (t === 'tree') state.course.features.push({ id: 'u' + Date.now(), kind: 'tree', type: 'point', coord: p, tags: { natural: 'tree' } });
       else {
         const label = prompt('Label text (e.g. CLUBHOUSE, RESTROOMS)');
-        if (!label) return;
+        if (!label) { state.history.pop(); updateUndo(); return; }
         state.course.pois.push({ label: label.toUpperCase(), coord: p });
       }
       changed();
@@ -339,6 +484,7 @@
     const t = state.tool, d = state.draft, kind = toolKind(t);
     const c = state.course;
     if (!c) return;
+    const before = JSON.stringify(c);
     if (kind === 'polygon') {
       if (d.length < 3) return status('A shape needs at least 3 points', 'error');
       const ring = d.concat([d[0]]);
@@ -361,6 +507,7 @@
       if (d.length < 2) return status('A line needs at least 2 points', 'error');
       c.features.push({ id: 'u' + Date.now(), kind: t, type: 'line', coords: d.slice(), tags: S.kindToTags(t) });
     }
+    state.history.push(before);
     state.draft = [];
     drawDraft();
     changed();
@@ -370,6 +517,7 @@
     if (state.tool !== 'select') return; // let the click reach the map for drawing
     L.DomEvent.stopPropagation(e);
     state.selected = { coll, idx };
+    state.vertex = null;
     showSelection();
     drawMapCourse();
   }
@@ -377,15 +525,18 @@
   function showSelection() {
     const box = $('#selection');
     const s = state.selected, c = state.course;
-    if (!s || !c) { box.hidden = true; return; }
+    if (!s || !c || !editTarget()) { box.hidden = true; return; }
     box.hidden = false;
     let label = '';
     if (s.coll === 'features') label = c.features[s.idx].kind;
     if (s.coll === 'holes') { const h = c.holes[s.idx]; label = `Hole ${h.ref} · par ${h.par || '?'}`; }
     if (s.coll === 'pois') label = 'Label: ' + c.pois[s.idx].label;
     if (s.coll === 'boundary') label = 'Course boundary';
-    box.innerHTML = `<b></b><div class="row wrap"></div>`;
+    box.innerHTML = `<b></b><div class="hint"></div><div class="row wrap"></div>`;
     box.firstChild.textContent = 'Selected: ' + label;
+    box.children[1].textContent = editTarget() && editTarget().point
+      ? 'Drag the ✥ handle to move it.'
+      : 'Drag ✥ to move it, drag the white points to reshape, drag or tap a small dot to add a point. Tap a point, then Delete point to remove it.';
     const row = box.lastChild;
     const btn = (txt, fn) => { const b = document.createElement('button'); b.className = 'btn'; b.textContent = txt; b.onclick = fn; row.appendChild(b); };
     if (s.coll === 'holes') {
@@ -393,14 +544,29 @@
         const h = c.holes[s.idx];
         const ans = prompt('Hole number, par, handicap', `${h.ref} ${h.par || ''} ${h.handicap || ''}`.trim());
         if (!ans) return;
+        pushHistory();
         const [r, p, hc] = ans.split(/[\s,/]+/).map((v) => parseInt(v, 10));
         if (r) h.ref = r;
         h.par = p || h.par; h.handicap = hc || h.handicap;
         changed(); showSelection();
       });
-      btn('Reverse direction', () => { c.holes[s.idx].path.reverse(); changed(); });
+      btn('Reverse direction', () => { pushHistory(); c.holes[s.idx].path.reverse(); changed(); });
+    }
+    const t = editTarget();
+    if (state.vertex && t && t.rings) {
+      btn('Delete point', () => {
+        const r = t.rings[state.vertex.k];
+        if (!r) return;
+        if (r.length - 1 < (t.closed ? 4 : 2)) return status('Too few points left to remove one', 'error');
+        pushHistory();
+        r.splice(state.vertex.i, 1);
+        if (t.closed && state.vertex.i === 0) r[r.length - 1] = r[0].slice();
+        state.vertex = null;
+        changed(); showSelection();
+      });
     }
     btn('Delete', () => {
+      pushHistory();
       if (s.coll === 'boundary') c.boundary = null; else c[s.coll].splice(s.idx, 1);
       state.selected = null; showSelection(); changed();
     });
@@ -455,7 +621,7 @@
   function setupPanZoom() {
     const svg = $('#course-svg');
     const pts = new Map();
-    let moved = 0, downTarget = null, lastPinch = null;
+    let moved = 0, downTarget = null, lastPinch = null, drag = null;
     const scale = () => {
       const v = state.vb;
       return Math.max(v[2] / svg.clientWidth, v[3] / svg.clientHeight);
@@ -484,6 +650,14 @@
     }, { passive: false });
     svg.addEventListener('pointerdown', (e) => {
       if (!state.vb) return;
+      if (state.editCourse && pts.size === 0) {
+        const el = e.target.closest('[data-f], [data-poi], .badge');
+        if (el) {
+          e.preventDefault();
+          const els = el.dataset.f != null ? [...svg.querySelectorAll(`[data-f="${el.dataset.f}"]`)] : [el];
+          drag = { el, els, id: e.pointerId, start: svgPt(svg, e.clientX, e.clientY), d: [0, 0] };
+        }
+      }
       pts.set(e.pointerId, [e.clientX, e.clientY]);
       moved = 0; downTarget = e.target; lastPinch = null;
     });
@@ -491,6 +665,15 @@
       if (!pts.has(e.pointerId)) return;
       const prev = pts.get(e.pointerId);
       const cur = [e.clientX, e.clientY];
+      if (drag && drag.id === e.pointerId && pts.size === 1) {
+        const p = svgPt(svg, cur[0], cur[1]);
+        drag.d = [p[0] - drag.start[0], p[1] - drag.start[1]];
+        drag.els.forEach((n) => n.setAttribute('transform', `translate(${drag.d[0].toFixed(1)} ${drag.d[1].toFixed(1)})`));
+        moved += Math.abs(cur[0] - prev[0]) + Math.abs(cur[1] - prev[1]);
+        pts.set(e.pointerId, cur);
+        return;
+      }
+      if (drag) { drag.els.forEach((n) => n.removeAttribute('transform')); drag = null; }
       if (pts.size === 1) {
         const s = scale();
         state.vb[0] -= (cur[0] - prev[0]) * s;
@@ -518,6 +701,13 @@
       if (!pts.has(e.pointerId)) return;
       pts.delete(e.pointerId);
       lastPinch = null;
+      if (drag && moved >= 4) {
+        const { el, d } = drag;
+        drag = null;
+        commitCourseDrag(el, d);
+        return;
+      }
+      if (drag) { drag.els.forEach((n) => n.removeAttribute('transform')); drag = null; }
       if (pts.size === 0) {
         if (moved < 6 && downTarget) {
           const badge = downTarget.closest && downTarget.closest('.badge');
@@ -530,7 +720,71 @@
     window.addEventListener('pointercancel', up);
   }
 
+  function commitCourseDrag(el, d) {
+    const P = state.coursePrep.P;
+    const c = state.course;
+    pushHistory();
+    if (el.dataset.f != null) moveItem('features', +el.dataset.f, d, P);
+    else if (el.dataset.poi != null) moveItem('pois', +el.dataset.poi, d, P);
+    else if (el.dataset.hole != null) c.holes[+el.dataset.hole].badge = P.inv([+el.dataset.x + d[0], +el.dataset.y + d[1]]);
+    changed();
+  }
+
   // ----------------------------------------------------------- hole view
+  function setupHoleDrag() {
+    const svg = $('#hole-svg');
+    let drag = null;
+    svg.addEventListener('pointerdown', (e) => {
+      if (!state.editHole || !state.holeGeo) return;
+      const el = e.target.closest('[data-callout], .flag, [data-f]');
+      if (!el) return;
+      e.preventDefault();
+      svg.setPointerCapture(e.pointerId);
+      let type = 'f', els = [el];
+      if (el.dataset.callout) type = 'callout';
+      else if (el.classList.contains('flag')) type = 'flag';
+      else els = [...svg.querySelectorAll(`[data-f="${el.dataset.f}"]`)];
+      drag = { el, els, type, id: e.pointerId, start: svgPt(svg, e.clientX, e.clientY), d: [0, 0] };
+    });
+    svg.addEventListener('pointermove', (e) => {
+      if (!drag || e.pointerId !== drag.id) return;
+      const p = svgPt(svg, e.clientX, e.clientY);
+      drag.d = [p[0] - drag.start[0], p[1] - drag.start[1]];
+      // Map features live inside the rotated group: un-rotate the drag.
+      const t = drag.type === 'f' ? G.rotate(drag.d, -state.holeGeo.rad, [0, 0]) : drag.d;
+      drag.els.forEach((n) => n.setAttribute('transform', `translate(${t[0].toFixed(2)} ${t[1].toFixed(2)})`));
+    });
+    const end = (e) => {
+      if (!drag || e.pointerId !== drag.id) return;
+      const { type, el, d } = drag;
+      drag = null;
+      const g = state.holeGeo;
+      if (Math.hypot(d[0], d[1]) < 3 * g.mpp) { renderHole(); return; }
+      const c = state.course;
+      const h = c.holes[state.holeIdx];
+      const P = g.prep.P;
+      pushHistory();
+      if (type === 'callout') {
+        c.layout = c.layout || {};
+        c.layout.callouts = c.layout.callouts || {};
+        const m = c.layout.callouts[h.ref] = c.layout.callouts[h.ref] || {};
+        const o = m[el.dataset.callout] || [0, 0];
+        m[el.dataset.callout] = [o[0] + d[0] / g.mpp, o[1] + d[1] / g.mpp];
+      } else if (type === 'flag') {
+        const e2 = el.querySelector('ellipse');
+        const local = G.rotate([+e2.getAttribute('cx') + d[0], +e2.getAttribute('cy') + d[1]], -g.rad, g.tee);
+        const ll = P.inv(local);
+        if (g.pinIdx != null) c.features[g.pinIdx].coord = ll;
+        else c.features.push({ id: 'u' + Date.now(), kind: 'pin', type: 'point', coord: ll, tags: { golf: 'pin' } });
+      } else {
+        moveItem('features', +el.dataset.f, G.rotate(d, -g.rad, [0, 0]), P);
+      }
+      changed();
+    };
+    svg.addEventListener('pointerup', end);
+    svg.addEventListener('pointercancel', end);
+  }
+
   function renderHole() {
     const c = state.course;
     const empty = $('#hole-empty');
@@ -549,7 +803,9 @@
       prep: state.prep, pxHeight: svg.clientHeight || 760,
       labels: $('#h-labels').checked, yardages: $('#h-yards').checked,
       satellite: $('#h-sat').checked, blend: +$('#h-blend').value,
+      calloutOffsets: c.layout && c.layout.callouts && c.layout.callouts[c.holes[state.holeIdx].ref],
     });
+    state.holeGeo = r ? r.geo : null;
     if (!r) { svg.innerHTML = ''; return; }
     svg.setAttribute('viewBox', r.viewBox.map((x) => x.toFixed(1)).join(' '));
     svg.innerHTML = r.svg;
@@ -671,6 +927,25 @@
       status('Trace the course boundary, then fairways, greens and hole lines');
     };
     $('#btn-render').onclick = () => show('course');
+    $$('.btn-undo').forEach((b) => { b.onclick = undo; });
+    $('#c-edit').addEventListener('change', (e) => {
+      state.editCourse = e.target.checked;
+      $('#course-svg').classList.toggle('editing', state.editCourse);
+      if (state.editCourse) status('Drag fairways, greens, bunkers, water, hole numbers or labels. Drag empty space to pan.');
+    });
+    $('#h-edit').addEventListener('change', (e) => {
+      state.editHole = e.target.checked;
+      $('#hole-svg').classList.toggle('editing', state.editHole);
+      if (state.editHole) status('Drag labels, the flag, or any green, bunker, fairway, tee or hazard');
+    });
+    $('#h-reset').onclick = () => {
+      const c = state.course;
+      const h = c && c.holes[state.holeIdx];
+      if (!h || !c.layout || !c.layout.callouts || !c.layout.callouts[h.ref]) return status('Labels are already in their automatic places');
+      pushHistory();
+      delete c.layout.callouts[h.ref];
+      changed();
+    };
     $('#file-import').addEventListener('change', (e) => { if (e.target.files[0]) importFile(e.target.files[0]); e.target.value = ''; });
     $('#btn-export-json').onclick = () => state.course && download(slug() + '.golfsimp.json', new Blob([JSON.stringify(state.course)], { type: 'application/json' }));
     $('#btn-export-geojson').onclick = () => state.course && download(slug() + '.geojson', new Blob([JSON.stringify(S.toGeoJSON(state.course))], { type: 'application/geo+json' }));
@@ -702,6 +977,7 @@
     $('#h-png').onclick = () => exportPNG($('#hole-svg'), slug() + '-hole-' + (state.course.holes[state.holeIdx] || {}).ref);
     document.addEventListener('keydown', (e) => {
       if (e.target.matches('input, textarea')) return;
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !e.shiftKey) { e.preventDefault(); undo(); return; }
       if (state.view === 'hole' && e.key === 'ArrowRight') step(1);
       if (state.view === 'hole' && e.key === 'ArrowLeft') step(-1);
       if (state.view === 'map' && e.key === 'Enter' && state.draft.length) finishDraft();
@@ -718,6 +994,7 @@
     initMap();
     wire();
     setupPanZoom();
+    setupHoleDrag();
     let restored = null;
     try { restored = JSON.parse(localStorage.getItem(LS_COURSE) || 'null'); } catch (e) { /* ignore */ }
     const params = new URLSearchParams(location.search);
@@ -733,6 +1010,7 @@
     if (v) show(v);
   }
 
-  window.GolfSimp = { state, setCourse, show, renderHole, renderCourse };
+  window.GolfSimp = { state, setCourse, show, renderHole, renderCourse, undo,
+    focus: (lonlat, z) => map && map.setView([lonlat[1], lonlat[0]], z || 19) };
   document.addEventListener('DOMContentLoaded', init);
 })();

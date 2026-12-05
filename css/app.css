@@ -85,6 +85,15 @@ input[type=search], input[type=url], input[type=password], input:not([type]), te
 .map-fallback { position: absolute; inset: 0; display: grid; place-items: center; padding: 30px; text-align: center; color: var(--ink-2); }
 .leaflet-tooltip.hole-tip { background: var(--cream); border: 2px solid var(--ink); border-radius: 99px; font-weight: 800; padding: 1px 7px; color: var(--ink); box-shadow: none; }
 
+/* edit handles on the map */
+.h-vertex { background: #fff; border: 2px solid #00c8e8; border-radius: 50%; box-shadow: 0 1px 4px #0006; cursor: grab; }
+.h-vertex.active { background: #00c8e8; border-color: #fff; }
+.h-mid { background: #00c8e8cc; border: 1.5px solid #fff; border-radius: 50%; cursor: copy; }
+.h-move { background: #16301e; color: #fff; border: 2px solid #fff; border-radius: 50%; display: grid; place-items: center; font-size: 18px; line-height: 1; cursor: move; box-shadow: 0 2px 8px #0007; }
+.btn:disabled { opacity: .45; cursor: default; }
+.move-toggle { background: #fff; border: 1px solid #00000026; border-radius: 8px; padding: 5px 9px; font-weight: 600; }
+.move-toggle:has(input:checked) { background: #00c8e8; border-color: #00a9c4; color: #05323b; }
+
 /* ------------------------------------------------------------ course view */
 #view-course, #view-hole { flex-direction: column; }
 .toolbar { display: flex; align-items: center; gap: 8px; padding: 8px 14px; border-bottom: 1px solid var(--line); flex-wrap: wrap; background: var(--cream); }
@@ -95,7 +104,13 @@ input[type=search], input[type=url], input[type=password], input:not([type]), te
 .course-canvas { background: var(--cream); }
 #course-svg { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: grab; font-family: var(--font); user-select: none; }
 #course-svg:active { cursor: grabbing; }
+#course-svg .badge { cursor: pointer; }
 #course-svg .badge:hover circle:nth-child(2) { fill: #fff; }
+#course-svg.editing [data-f], #course-svg.editing .badge, #course-svg.editing .poi,
+#hole-svg.editing [data-f], #hole-svg.editing [data-callout], #hole-svg.editing .flag { cursor: move; }
+#course-svg.editing [data-f]:hover, #hole-svg.editing [data-f]:hover { filter: brightness(1.12) drop-shadow(0 0 3px #00c8e8); }
+#hole-svg.editing { touch-action: none; }
+#hole-svg.editing [data-callout]:hover rect, #hole-svg.editing .flag:hover path { filter: drop-shadow(0 0 3px #00c8e8); }
 .empty { position: absolute; inset: 0; display: grid; place-items: center; color: var(--ink-2); text-align: center; padding: 20px; }
 .legend { display: flex; flex-wrap: wrap; gap: 6px 22px; padding: 10px 18px; font-size: 15px; background: #fffaf0; border-top: 1px solid var(--line); }
 .legend span { display: inline-flex; align-items: center; gap: 8px; }

@@ -37,7 +37,7 @@
 
         <div class="panel">
           <h3>Trace from satellite</h3>
-          <p class="hint">Fill gaps in OpenStreetMap, or map a course from scratch, by drawing over Esri imagery. Pick a tool, tap the map to add points, then press <b>Finish</b> (or tap the first point).</p>
+          <p class="hint">Fill gaps in OpenStreetMap, or map a course from scratch, by drawing over Esri imagery. Pick a tool, tap the map to add points, then press <b>Finish</b> (or tap the first point). With <b>Select</b>, tap anything to move or reshape it.</p>
           <div class="tools" id="tools">
             <button class="tool active" data-tool="select">Select</button>
             <button class="tool" data-tool="hole" data-kind="line">Hole line</button>
@@ -63,6 +63,7 @@
           <div id="selection" class="selection" hidden></div>
           <div class="row wrap">
             <button class="btn" id="btn-blank">New blank course here</button>
+            <button class="btn btn-undo" disabled>Undo</button>
             <button class="btn" id="btn-render">Render course →</button>
           </div>
         </div>
@@ -100,6 +101,8 @@
       <div class="toolbar">
         <div class="stats" id="course-stats"></div>
         <div class="spacer"></div>
+        <label class="check move-toggle"><input type="checkbox" id="c-edit"> Move items</label>
+        <button class="btn btn-undo" disabled>Undo</button>
         <label class="check"><input type="checkbox" id="c-smooth" checked> Smooth</label>
         <label class="check"><input type="checkbox" id="c-sat"> Satellite</label>
         <input type="range" id="c-blend" min="0" max="1" step="0.05" value="0.55" title="Satellite blend">
@@ -121,6 +124,9 @@
         <div class="chips" id="hole-chips"></div>
         <button class="btn" id="h-next" aria-label="Next hole">›</button>
         <div class="spacer"></div>
+        <label class="check move-toggle"><input type="checkbox" id="h-edit"> Move items</label>
+        <button class="btn" id="h-reset">Reset labels</button>
+        <button class="btn btn-undo" disabled>Undo</button>
         <label class="check"><input type="checkbox" id="h-labels" checked> Labels</label>
         <label class="check"><input type="checkbox" id="h-yards" checked> Yardages</label>
         <label class="check"><input type="checkbox" id="h-sat"> Satellite</label>

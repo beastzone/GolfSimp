@@ -31,6 +31,14 @@ The OpenGolfAPI search route is not in its published schema, so the app tries se
 
 Hole views need hole lines (`golf=hole`: a line from tee to green, with `ref`/`par`/`handicap` tags). Where OSM lacks them, draw them with the **Hole line** tool: tap the tee, any dogleg points, then the green.
 
+## Moving things around
+
+Every change can be undone with **Undo** or Ctrl/Cmd+Z.
+
+- **Find & trace map**: choose **Select**, then tap any feature, hole line, label or the boundary. Drag ✥ to move the whole thing and drag the white points to reshape it. Drag or tap a small blue dot to add a point. To remove a point, tap it and press **Delete point**. Changes update both illustrated views.
+- **Course view**: tick **Move items**, then drag fairways, greens, tees, bunkers, water, fescue, buildings, hole-number badges or labels. Dragging empty space still pans.
+- **Hole view**: tick **Move items**, then drag the callout labels, the flag (this moves the pin) or any green, bunker, fairway, tee or hazard. Label positions are saved per hole; **Reset labels** puts them back.
+
 ## Import / export
 
 - Import a GolfSimp JSON, Overpass JSON, GeoJSON (with a `kind` property or OSM `golf=*` tags), or an OpenGolfAPI course record.

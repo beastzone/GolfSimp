@@ -28,8 +28,8 @@
   function prepare(course, smooth) {
     const P = G.projection(course.center[1], course.center[0]);
     const sm = (r, closed) => (smooth ? G.chaikin(r, 2, closed) : r);
-    const feats = course.features.map((f) => {
-      const o = { kind: f.kind, type: f.type, tags: f.tags || {}, id: f.id };
+    const feats = course.features.map((f, i) => {
+      const o = { kind: f.kind, type: f.type, tags: f.tags || {}, id: f.id, i };
       if (f.type === 'polygon') {
         o.rings = f.rings.map((r) => sm(r.map(P.fwd), true));
         o.bb = G.bbox(o.rings);
@@ -44,9 +44,9 @@
       }
       return o;
     });
-    const holes = course.holes.map((h) => Object.assign({}, h, { L: h.path.map(P.fwd) }));
+    const holes = course.holes.map((h) => Object.assign({}, h, { L: h.path.map(P.fwd), B: h.badge ? P.fwd(h.badge) : null }));
     const boundary = course.boundary ? course.boundary.map((r) => sm(r.map(P.fwd), true)) : null;
-    const pois = course.pois.map((p) => ({ label: p.label, p: P.fwd(p.coord) }));
+    const pois = course.pois.map((p, i) => ({ label: p.label, p: P.fwd(p.coord), i }));
     return { P, feats, holes, boundary, pois };
   }
   Rn.prepare = prepare;
@@ -111,8 +111,8 @@
     const ps = Math.max(1, ext / 900); // pattern scale
     const by = (k) => feats.filter((f) => f.kind === k);
     const polys = (k) => by(k).filter((f) => f.rings);
-    const pathList = (arr, attrs) => arr.map((f) => `<path d="${ringsD(f.rings)}" ${attrs}/>`).join('');
-    const lines = (arr, attrs) => arr.filter((f) => f.coords).map((f) => `<path d="${lineD(f.coords)}" ${attrs}/>`).join('');
+    const pathList = (arr, attrs) => arr.map((f) => `<path data-f="${f.i}" d="${ringsD(f.rings)}" ${attrs}/>`).join('');
+    const lines = (arr, attrs) => arr.filter((f) => f.coords).map((f) => `<path data-f="${f.i}" d="${lineD(f.coords)}" ${attrs}/>`).join('');
 
     // Outline of the property; without one, use a padded hull.
     let outlineD, outlineStroke = 0;
@@ -165,8 +165,8 @@
     const r = Math.max(9, ext / 62);
     holes.forEach((h, i) => {
       const L = G.length(h.L);
-      const p = G.along(h.L, L * (h.L.length > 2 ? 0.5 : 0.55)).p;
-      out.push(`<g class="badge" data-hole="${i}" style="cursor:pointer">
+      const p = h.B || G.along(h.L, L * (h.L.length > 2 ? 0.5 : 0.55)).p;
+      out.push(`<g class="badge" data-hole="${i}" data-x="${f1(p[0])}" data-y="${f1(p[1])}">
 <circle cx="${f1(p[0])}" cy="${f1(p[1] + r * 0.12)}" r="${f1(r)}" fill="#000" opacity=".25"/>
 <circle cx="${f1(p[0])}" cy="${f1(p[1])}" r="${f1(r)}" fill="${C.badge}" stroke="${C.badgeEdge}" stroke-width="${f1(r * 0.12)}"/>
 <text x="${f1(p[0])}" y="${f1(p[1] + r * 0.36)}" text-anchor="middle" font-size="${f1(r * 1.0)}" font-weight="700" fill="${C.ink}">${h.ref}</text></g>`);
@@ -182,13 +182,13 @@
       const h = fs * 1.9;
       let y = p.p[1] - h * 1.3;
       // Nudge upwards until it clears earlier labels.
-      for (let k = 0; k < 12; k++) {
+      for (let k = 0; k < 12 && !course.pois[p.i].placed; k++) {
         const hit = boxes.find((b) => Math.abs(b.x - p.p[0]) < (b.w + w) / 2 + fs * 0.3 && Math.abs(b.y - y) < h * 1.1);
         if (!hit) break;
         y = hit.y - h * 1.15;
       }
       boxes.push({ x: p.p[0], y, w });
-      out.push(`<g class="poi"><rect x="${f1(p.p[0] - w / 2)}" y="${f1(y - h / 2)}" width="${f1(w)}" height="${f1(h)}" rx="${f1(h / 2)}" fill="${C.badge}" stroke="#00000022" stroke-width="${f1(fs * 0.08)}"/>
+      out.push(`<g class="poi" data-poi="${p.i}"><rect x="${f1(p.p[0] - w / 2)}" y="${f1(y - h / 2)}" width="${f1(w)}" height="${f1(h)}" rx="${f1(h / 2)}" fill="${C.badge}" stroke="#00000022" stroke-width="${f1(fs * 0.08)}"/>
 <text x="${f1(p.p[0])}" y="${f1(y + fs * 0.36)}" text-anchor="middle" font-size="${f1(fs)}" font-weight="700" letter-spacing="${f1(fs * 0.12)}" fill="${C.ink}">${esc(p.label)}</text></g>`);
     });
 
@@ -219,7 +219,7 @@
     let pin = useGreen ? useGreen.c : gr;
     const pinF = pins.find((f) => useGreen ? G.pipRings(f.p, useGreen.rings) : G.dist(f.p, gr) < 25);
     if (pinF) pin = pinF.p;
-    return { path, tee, gr, L, green: useGreen, greenR, pin };
+    return { path, tee, gr, L, green: useGreen, greenR, pin, pinIdx: pinF ? pinF.i : null };
   }
 
   /** Single hole, rotated so it plays bottom-to-top. Returns
@@ -271,8 +271,8 @@
     const vis = prep.feats.filter((f) => G.bboxOverlap(f.bb, pbb));
     const by = (k) => vis.filter((f) => f.kind === k && f.rings);
     const inside = (f) => f.rings ? (inPerim(f.c) || f.rings[0].some(inPerim)) : f.coords ? f.coords.some(inPerim) : inPerim(f.p);
-    const pathList = (arr, attrs) => arr.map((f) => `<path d="${ringsD(f.rings)}" ${attrs}/>`).join('');
-    const lines = (arr, attrs) => arr.map((f) => `<path d="${lineD(f.coords)}" ${attrs}/>`).join('');
+    const pathList = (arr, attrs) => arr.map((f) => `<path data-f="${f.i}" d="${ringsD(f.rings)}" ${attrs}/>`).join('');
+    const lines = (arr, attrs) => arr.map((f) => `<path data-f="${f.i}" d="${lineD(f.coords)}" ${attrs}/>`).join('');
 
     const sw = mpp; // one screen pixel in metres
     const out = [];
@@ -389,7 +389,7 @@
 <path d="M${f1(rTee[0] - 4 * sw)} ${f1(rTee[1] + 2 * sw)}L${f1(rTee[0] + 4 * sw)} ${f1(rTee[1] + 2 * sw)}L${f1(rTee[0] + 2 * sw)} ${f1(rTee[1] - 3 * sw)}L${f1(rTee[0] - 2 * sw)} ${f1(rTee[1] - 3 * sw)}Z" fill="#d8dcda" stroke="#8f9a95" stroke-width="${f1(0.8 * sw)}"/>
 <circle cx="${f1(rTee[0])}" cy="${f1(rTee[1] + 9 * sw)}" r="${f1(3 * sw)}" fill="#c9d0cd"/></g>`);
     const poleH = 30 * sw;
-    out.push(`<g><ellipse cx="${f1(rPin[0])}" cy="${f1(rPin[1])}" rx="${f1(3 * sw)}" ry="${f1(1.6 * sw)}" fill="#1b2a1b"/>
+    out.push(`<g class="flag"><ellipse cx="${f1(rPin[0])}" cy="${f1(rPin[1])}" rx="${f1(3 * sw)}" ry="${f1(1.6 * sw)}" fill="#1b2a1b"/>
 <line x1="${f1(rPin[0])}" y1="${f1(rPin[1])}" x2="${f1(rPin[0])}" y2="${f1(rPin[1] - poleH)}" stroke="#fff" stroke-width="${f1(1.8 * sw)}"/>
 <path d="M${f1(rPin[0])} ${f1(rPin[1] - poleH)}l${f1(17 * sw)} ${f1(5 * sw)}l${f1(-17 * sw)} ${f1(5.5 * sw)}Z" fill="#e3262f"/></g>`);
 
@@ -478,10 +478,13 @@
       };
       place(sides.left, true);
       place(sides.right, false);
+      const offs = opt.calloutOffsets || {};
       callouts.forEach((c) => {
-        const ex = c.left ? c.x + c.w : c.x;
+        const o = offs[c.label];
+        if (o) { c.x += o[0] * mpp; c.y += o[1] * mpp; }
+        const ex = c.x + c.w / 2 < c.a[0] ? c.x + c.w : c.x;
         const ey = c.y + boxH / 2;
-        out.push(`<g class="callout"><path d="M${f1(c.a[0])} ${f1(c.a[1])}L${f1((c.a[0] + ex) / 2)} ${f1(ey)}L${f1(ex)} ${f1(ey)}" fill="none" stroke="#fff" stroke-width="${f1(1.2 * sw)}"/>
+        out.push(`<g class="callout" data-callout="${c.label}"><path d="M${f1(c.a[0])} ${f1(c.a[1])}L${f1((c.a[0] + ex) / 2)} ${f1(ey)}L${f1(ex)} ${f1(ey)}" fill="none" stroke="#fff" stroke-width="${f1(1.2 * sw)}"/>
 <circle cx="${f1(c.a[0])}" cy="${f1(c.a[1])}" r="${f1(2.6 * sw)}" fill="#fff" stroke="#1d3a1f" stroke-width="${f1(0.8 * sw)}"/>
 <rect x="${f1(c.x)}" y="${f1(c.y)}" width="${f1(c.w)}" height="${f1(boxH)}" rx="${f1(2.5 * sw)}" fill="#1f3b22" fill-opacity=".82" stroke="#fff" stroke-width="${f1(1.2 * sw)}"/>
 ${icon(c.icon, c.x + fs * 1.25, c.y + boxH / 2, fs * 0.62)}
@@ -497,6 +500,8 @@ ${icon(c.icon, c.x + fs * 1.25, c.y + boxH / 2, fs * 0.62)}
         ref: hole.ref, par: hole.par, handicap: hole.handicap, yards: hole.yards || yardsLine, yardsLine,
         name: hole.name,
       }),
+      // What the UI needs to turn screen drags back into map coordinates.
+      geo: { rad, tee, mpp, pinIdx: ctx.pinIdx, prep },
     };
   };
 
