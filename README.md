@@ -72,11 +72,17 @@ Every change can be undone with **Undo** or Ctrl/Cmd+Z.
 
 Data © OpenStreetMap contributors (ODbL). OpenGolfAPI data is ODbL (source=OpenGolf). Imagery © Esri, Maxar, Earthstar Geographics.
 
+## Hole drawings
+
+Each fairway, green, tee and bunker is matched to the hole it belongs to (greens by the end of the hole line, tees by its start, fairways by how much of the hole line runs through them, bunkers by distance). A hole drawing shows only its own playing areas, inside an outline fitted to them, so neighbouring holes on a tight course don't show up in it. Water, creeks, woods, paths and trees are shared and drawn wherever they fall. When the mapped hole line is a straight tee-to-green line that misses a bending fairway, the aim line and yardage markers go through the middle of that fairway at drive distance instead.
+
 ## Speed
 
 Almost all waiting is on the free OpenStreetMap Overpass servers; drawing a course takes well under a second even on a phone. To keep that wait short:
 
 - Servers are asked in parallel: if the first hasn't answered within 5 s, the next is asked too, and the first good answer wins. Servers that hung or failed go to the back of the queue for 10 minutes.
+- When the course's area is already known (from a search result or the course lookup), the course and everything on it come back in one request instead of two.
+- Intermittent server errors are retried for up to about 45 seconds before giving up.
 - Downloads are saved in the browser for 14 days, so reopening a course is instant. **Data sources → Clear saved downloads** empties that.
 - **Data sources → Test servers** shows which servers answer from your device, and how fast.
 

@@ -75,9 +75,54 @@
     const holes = course.holes.map((h) => Object.assign({}, h, { L: h.path.map(P.fwd), B: h.badge ? P.fwd(h.badge) : null }));
     const boundary = course.boundary ? course.boundary.map((r) => sm(r.map(P.fwd), true)) : null;
     const pois = course.pois.map((p, i) => ({ label: p.label, p: P.fwd(p.coord), i }));
+    assignToHoles(feats, holes);
     return { P, feats, holes, boundary, pois };
   }
   Rn.prepare = prepare;
+
+  // Which hole owns each fairway, green, tee and bunker. On a tight course
+  // the holes run side by side, so a hole drawing must leave out its
+  // neighbours' playing areas. Sets f.hole to the hole index, or -1.
+  const PLAY = /^(fairway|green|tee|bunker)$/;
+  function assignToHoles(feats, holes) {
+    const hs = holes.filter((h) => h.L && h.L.length > 1).map((h) => {
+      const L = G.length(h.L);
+      return { h, L, samples: G.resample(h.L, 4), end: h.L[h.L.length - 1], start: h.L[0] };
+    });
+    const idxOf = new Map(holes.map((h, i) => [h, i]));
+    feats.forEach((f) => {
+      f.hole = -1;
+      if (!PLAY.test(f.kind) || !f.rings || !hs.length) return;
+      let best = -1, bestScore = Infinity;
+      hs.forEach((H) => {
+        let score;
+        const cl = G.closest(f.c, H.h.L);
+        if (f.kind === 'green') {
+          score = G.pipRings(H.end, f.rings) ? 0 : G.dist(f.c, H.end);
+          if (score > 70) return;
+        } else if (f.kind === 'tee') {
+          // Tees sit at (or behind) the start of their hole.
+          score = cl.d + Math.max(0, cl.s - 0.3 * H.L) * 0.8;
+          if (score > 90) return;
+        } else if (f.kind === 'fairway') {
+          const inside = H.samples.filter((q) => G.pipRings(q, f.rings)).length * 4;
+          score = inside > 0 ? -inside : cl.d;
+          if (score > 70) return;
+        } else {
+          // Bunkers: nearest hole line, but greenside ones go with the green.
+          score = Math.min(cl.d, Math.max(0, G.dist(f.c, H.end) - 12));
+          if (score > 60) return;
+        }
+        if (score < bestScore) { bestScore = score; best = idxOf.get(H.h); }
+      });
+      f.hole = best;
+      f.holeScore = bestScore;
+    });
+    // A hole has one green: a second one nearby is a practice green.
+    const bestGreen = {};
+    feats.forEach((f) => { if (f.kind === 'green' && f.hole >= 0 && (!bestGreen[f.hole] || f.holeScore < bestGreen[f.hole].holeScore)) bestGreen[f.hole] = f; });
+    feats.forEach((f) => { if (f.kind === 'green' && f.hole >= 0 && bestGreen[f.hole] !== f) f.hole = -1; });
+  }
 
   /** Esri World Imagery tiles covering a local bbox, as SVG <image>s. */
   Rn.tiles = function (P, bb, mpp) {
@@ -238,11 +283,38 @@
   /** Choose features that belong to a hole: the green/tee nearest the ends
    * of the hole line, fairways overlapping its corridor, etc. */
   function holeContext(prep, hole) {
-    const path = hole.L;
+    let path = hole.L;
     const tee = path[0], gr = path[path.length - 1];
+    // Hole lines in OpenStreetMap are often drawn straight from tee to green
+    // and miss a bending fairway. For the drawing, aim at the middle of this
+    // hole's own fairway at a typical drive distance instead.
+    const hiF = prep.holes.indexOf(hole);
+    const fw = prep.feats.filter((f) => f.kind === 'fairway' && f.hole === hiF && f.rings).sort((a, b) => b.area - a.area)[0];
+    const straight = G.dist(tee, gr);
+    if (fw && straight > 180 && hole.par !== 3) {
+      const u = G.norm(G.sub(gr, tee)), nv = [-u[1], u[0]];
+      const loc = (v) => { const d = G.sub(v, tee); return [d[0] * u[0] + d[1] * u[1], d[0] * nv[0] + d[1] * nv[1]]; };
+      const pts = fw.rings[0].map(loc);
+      const sMin = Math.min(...pts.map((q) => q[0])), sMax = Math.max(...pts.map((q) => q[0]));
+      if (sMax - sMin > 30) {
+        const target = Math.max(sMin + 15, Math.min(sMax - 15, Math.min(215, straight * 0.62)));
+        // The fairway's cross-section at that distance.
+        const xs = [];
+        for (let k = 0; k < pts.length; k++) {
+          const a = pts[k], b = pts[(k + 1) % pts.length];
+          if ((a[0] - target) * (b[0] - target) <= 0 && a[0] !== b[0]) xs.push(a[1] + ((target - a[0]) / (b[0] - a[0])) * (b[1] - a[1]));
+        }
+        if (xs.length >= 2) {
+          const off = (Math.min(...xs) + Math.max(...xs)) / 2;
+          const A = G.add(tee, G.add(G.mul(u, target), G.mul(nv, off)));
+          if (G.pipRings(A, fw.rings) && G.closest(A, path).d > 8) path = [tee, A, gr];
+        }
+      }
+    }
     const L = G.length(path);
     const near = (f, p) => (f.rings && G.pipRings(p, f.rings) ? 0 : G.dist(f.c || f.p, p));
-    const greens = prep.feats.filter((f) => f.kind === 'green' && f.rings);
+    const hi = prep.holes.indexOf(hole);
+    const greens = prep.feats.filter((f) => f.kind === 'green' && f.rings && (f.hole === hi || f.hole === -1 || f.hole == null));
     const green = greens.slice().sort((a, b) => near(a, gr) - near(b, gr))[0];
     const useGreen = green && near(green, gr) < 60 ? green : null;
     let greenR = 14;
@@ -277,11 +349,28 @@
     const wTee = Math.max(28, Math.min(40, L * 0.09));
     const wMid = Math.max(52, Math.min(76, L * 0.15));
     const wGreen = Math.max(44, greenR + 30);
-    const wfn = (t) => {
+    const wfnTaper = (t) => {
       const s = t * extL;
       const tt = Math.max(0, Math.min(1, (s - behind) / L));
       if (tt < 0.55) return wTee + (wMid - wTee) * Math.sqrt(tt / 0.55);
       return wMid + (wGreen - wMid) * ((tt - 0.55) / 0.45);
+    };
+    // Fit the outline to this hole's own fairways, greens, tees and bunkers.
+    const own = prep.feats.filter((f) => f.hole === idx && f.rings);
+    const extS = G.length(ext);
+    const STEP = 4, n = Math.max(2, Math.ceil(extS / STEP) + 1);
+    const need = new Array(n).fill(0);
+    own.forEach((f) => f.rings[0].forEach((v) => {
+      const c = G.closest(v, ext);
+      const k = Math.round(c.s / STEP);
+      for (let j = Math.max(0, k - 3); j <= Math.min(n - 1, k + 3); j++) need[j] = Math.max(need[j], c.d + 14);
+    }));
+    // Smooth so the outline flows rather than bulging around each shape.
+    const sm = need.map((_, i) => { let m = 0, c = 0; for (let j = Math.max(0, i - 5); j <= Math.min(n - 1, i + 5); j++) { m += need[j]; c++; } return Math.max(need[i] * 0.85, m / c); });
+    const wfn = (t) => {
+      const base = wfnTaper(t) * (own.length ? 0.62 : 1);
+      const k = Math.min(n - 1, Math.max(0, Math.round((t * extS) / STEP)));
+      return Math.min(130, Math.max(base, sm[k]));
     };
     const perim = G.chaikin(G.bufferLine(ext, wfn, 3), 1, true);
     const pbb = G.bbox([perim]);
@@ -300,7 +389,8 @@
     const vb = [rbb[0] - gap - labelW, rbb[1] - padY, rbb[2] - rbb[0] + 2 * (gap + labelW), vbH];
 
     // Features near the hole.
-    const vis = prep.feats.filter((f) => G.bboxOverlap(f.bb, pbb));
+    // Neighbouring holes' fairways, greens, tees and bunkers are left out.
+    const vis = prep.feats.filter((f) => G.bboxOverlap(f.bb, pbb) && !(f.hole >= 0 && f.hole !== idx));
     const by = (k) => vis.filter((f) => f.kind === k && f.rings);
     const inside = (f) => f.rings ? (inPerim(f.c) || f.rings[0].some(inPerim)) : f.coords ? f.coords.some(inPerim) : inPerim(f.p);
     const pathList = (arr, attrs) => arr.map((f) => `<path data-f="${f.i}" d="${ringsD(f.rings)}" ${attrs}/>`).join('');

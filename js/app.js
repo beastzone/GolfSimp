@@ -327,6 +327,7 @@
 
   // ----------------------------------------------------------- search
   async function doSearch(q) {
+    state.userActed = true;
     q = q.trim();
     if (!q) return;
     const list = $('#results');
@@ -370,9 +371,10 @@
   }
 
   async function openResult(it) {
+    state.userActed = true;
     try {
       if (it.source === 'opengolfapi') return await openOga(it);
-      if (it.golfCourse || it.osmCourse) return await loadOsm(it.osm.type, it.osm.id);
+      if (it.golfCourse || it.osmCourse) return await loadOsm(it.osm.type, it.osm.id, { bb: it.bb });
       // A place, not a course: look for courses around it.
       if (map && it.center) {
         map.setView([it.center[1], it.center[0]], 14);
@@ -386,7 +388,7 @@
 
   async function loadOsm(type, id, extra) {
     status('Loading course…', 'busy');
-    const c = await S.loadOsmCourse(type, id, (m) => status(m, 'busy'));
+    const c = await S.loadOsmCourse(type, id, (m) => status(m, 'busy'), extra && extra.bb);
     if (extra) {
       if (extra.name && (!c.name || c.name === 'Golf course')) c.name = extra.name;
       if (extra.scorecard) { c.scorecard = extra.scorecard; S.mergeScorecard(c); }
@@ -423,7 +425,7 @@
     try { near = await S.courseNear(it.center[1], it.center[0], it.name); } catch (e) {
       throw new Error('Couldn’t load the fairways and greens for ' + it.name + '. ' + e.message);
     }
-    if (near) return loadOsm(near.type, near.id, extra);
+    if (near) return loadOsm(near.type, near.id, Object.assign({}, extra, { bb: near.bb }));
     // No OSM course: start a traced course with the scorecard attached.
     const c = blankCourse(it.center, it.name);
     c.scorecard = extra.scorecard;
@@ -435,6 +437,7 @@
   }
 
   async function coursesInView() {
+    state.userActed = true;
     if (!map) return status('Map unavailable', 'error');
     if (map.getZoom() < 10) return status('Zoom in closer (to a town or city) first', 'error');
     const b = map.getBounds();
@@ -442,7 +445,7 @@
     try {
       const list = await S.coursesInBBox(b.getSouth(), b.getWest(), b.getNorth(), b.getEast());
       status(list.length ? `${list.length} course(s) found` : 'No golf courses mapped here');
-      showResults(list.map((c) => ({ source: 'osm', name: c.name, detail: `OSM ${c.type} ${c.id}`, center: c.center, osm: { type: c.type, id: c.id }, osmCourse: true })));
+      showResults(list.map((c) => ({ source: 'osm', name: c.name, detail: `OSM ${c.type} ${c.id}`, center: c.center, bb: c.bb, osm: { type: c.type, id: c.id }, osmCourse: true })));
     } catch (e) { status(e.message, 'error'); }
   }
 
@@ -463,27 +466,31 @@
    * the user opened in the meantime. */
   async function loadDemo(startup) {
     const before = state.course;
-    const untouched = () => !startup || state.course === before;
+    if (!startup) state.userActed = true;
+    // The background demo never overrides something the user has started.
+    const untouched = () => !startup || (!state.userActed && state.course === before);
     status('Loading a real course from OpenStreetMap…', 'busy');
     try {
-      // One request counts mapped holes around every candidate.
-      const q = '[out:json][timeout:25];' + DEMO_COURSES.map((d) => `way[golf=hole](around:1500,${d.lat},${d.lon});out count;`).join('');
-      const counts = (await S.overpass(q)).elements.map((e) => +((e.tags && (e.tags.ways || e.tags.total)) || 0));
-      let best = counts.findIndex((n) => n >= 9);
-      if (best < 0) best = counts.indexOf(Math.max(...counts));
+      // One request: mapped holes and golf courses around every candidate.
+      const q = '[out:json][timeout:25];' + DEMO_COURSES.map((d) => `way[golf=hole](around:1500,${d.lat},${d.lon});out count;nwr[leisure=golf_course](around:2500,${d.lat},${d.lon});out bb tags;`).join('');
+      const els = (await S.overpass(q)).elements;
+      const groups = [];
+      els.forEach((e) => { if (e.type === 'count') groups.push({ n: +((e.tags && (e.tags.ways || e.tags.total)) || 0), courses: [] }); else if (groups.length) groups[groups.length - 1].courses.push(S.courseOf(e)); });
+      let best = groups.findIndex((g) => g.n >= 9 && g.courses.length);
+      if (best < 0) best = groups.reduce((bi, g, i) => (g.courses.length && (bi < 0 || g.n > groups[bi].n) ? i : bi), -1);
+      if (best < 0) throw new Error('no demo course found');
       const d = DEMO_COURSES[best];
-      status('Loading ' + d.name + '…', 'busy');
-      const near = await S.courseNear(d.lat, d.lon, d.match);
-      if (!near) throw new Error('not found');
-      const c = await S.loadOsmCourse(near.type, near.id, (m) => status(m, 'busy'));
-      if (!untouched()) return status('');
+      const near = S.pickCourse(groups[best].courses, d.lat, d.lon, d.match);
+      status('Loading ' + (near.name || d.name) + '…', 'busy');
+      const c = await S.loadOsmCourse(near.type, near.id, (m) => status(m, 'busy'), near.bb);
+      if (!untouched()) return false;
       setCourse(c, { fit: true });
       status(`Demo: ${c.name}, ${c.holes.length} holes from OpenStreetMap. Turn on Satellite to compare.`);
       if (!startup) show('course');
       return true;
     } catch (e) {
       console.warn('Demo: falling back to the offline sample', e);
-      if (!untouched()) return status('');
+      if (!untouched()) return false;
       setCourse(Demo.course(), { fit: true });
       if (!startup) show('course');
       status('Couldn’t reach OpenStreetMap, so this is a made-up sample layout (it isn’t a real place). Try “Load demo course” again later for a real one.', 'error');

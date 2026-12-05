@@ -256,6 +256,7 @@
     return msg.slice(0, 120);
   }
   const BUSY = /rate limited|timed out|busy|HTTP 50\d/;
+  const FATAL = /static error|parse error|HTTP 400/;
 
   async function overpassOnce(url, query, signal, timeoutMs) {
     const host = new URL(url).host;
@@ -343,7 +344,7 @@
           resolve(json);
         }, (e) => {
           pending.delete(url);
-          if (!/cancelled/.test(e.message)) health[url] = { badUntil: Date.now() + (/timed out|unreachable/.test(e.message) ? PENALTY_MS : 60000) };
+          if (!/cancelled/.test(e.message)) health[url] = { badUntil: Date.now() + (/timed out|unreachable/.test(e.message) ? PENALTY_MS : 20000) };
           errs.push(e.message);
           finished++;
           if (done) return;
@@ -385,15 +386,20 @@
     if (!opts.fresh) { const hit = await cacheGet(query); if (hit) return hit; }
     let errs = [];
     const t0 = Date.now();
-    for (let pass = 0; pass < 2; pass++) {
+    for (let pass = 0; pass < 8; pass++) {
       try {
         const json = await overpassRace(query);
         if (json.elements.length || !opts.noCacheEmpty) cachePut(query, json);
         return json;
       } catch (e) { errs = errs.concat(e); }
-      // A second round only if every server was merely busy, and time allows.
-      if (!errs.every((m) => BUSY.test(m)) || Date.now() - t0 > 30000) break;
-      await new Promise((r) => setTimeout(r, 3000));
+      // Public servers fail intermittently (busy, or a worker answering with
+      // an internal error page); another round usually works. Give up at once
+      // only on a genuine query error, or after ~40 s.
+      if (errs.every((m) => FATAL.test(m)) || Date.now() - t0 > 45000) break;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) break;
+      // Nothing reachable at all (offline or blocked): two rounds are enough.
+      if (pass >= 1 && errs.every((m) => /unreachable/.test(m))) break;
+      await new Promise((r) => setTimeout(r, Math.min(6000, 1500 + pass * 1500)));
     }
     const uniq = [...new Set(errs)];
     console.warn('Overpass failed:', uniq.join('; '));
@@ -417,24 +423,24 @@
   S.overpass = overpass;
 
   /** Golf courses inside a lat/lon box: [{type,id,name,center:[lon,lat]}] */
+  const courseOf = (el) => {
+    const b = el.bounds;
+    return {
+      type: el.type, id: el.id, name: (el.tags && el.tags.name) || '',
+      center: b ? [(b.minlon + b.maxlon) / 2, (b.minlat + b.maxlat) / 2] : [el.lon, el.lat],
+      bb: b ? [b.minlat, b.minlon, b.maxlat, b.maxlon] : null,
+    };
+  };
+  S.courseOf = courseOf;
+
   S.coursesInBBox = async function (s, w, n, e) {
-    const q = `[out:json][timeout:25];nwr[leisure=golf_course](${s},${w},${n},${e});out center tags;`;
+    const q = `[out:json][timeout:25];nwr[leisure=golf_course](${s},${w},${n},${e});out bb tags;`;
     const json = await overpass(q);
-    return json.elements.map((el) => ({
-      type: el.type, id: el.id,
-      name: (el.tags && el.tags.name) || 'Unnamed golf course',
-      center: el.center ? [el.center.lon, el.center.lat] : [el.lon, el.lat],
-    }));
+    return json.elements.map(courseOf).map((c) => Object.assign(c, { name: c.name || 'Unnamed golf course' }));
   };
 
-  /** Nearest golf course to a point, preferring a name match. */
-  S.courseNear = async function (lat, lon, name) {
-    const q = `[out:json][timeout:25];nwr[leisure=golf_course](around:2500,${lat},${lon});out center tags;`;
-    const json = await overpass(q);
-    const list = json.elements.map((el) => ({
-      type: el.type, id: el.id, name: (el.tags && el.tags.name) || '',
-      center: el.center ? [el.center.lon, el.center.lat] : [el.lon, el.lat],
-    }));
+  /** Best course in a list for a point and a name. */
+  S.pickCourse = function (list, lat, lon, name) {
     if (!list.length) return null;
     const norm = (s) => (s || '').toLowerCase().replace(/golf|club|course|country|the|&|and|[^a-z0-9]/g, '');
     const nn = norm(name);
@@ -445,9 +451,50 @@
     return list.sort((a, b) => a.score - b.score)[0];
   };
 
+  /** Nearest golf course to a point, preferring a name match. */
+  S.courseNear = async function (lat, lon, name) {
+    const q = `[out:json][timeout:25];nwr[leisure=golf_course](around:2500,${lat},${lon});out bb tags;`;
+    const json = await overpass(q);
+    return S.pickCourse(json.elements.map(courseOf), lat, lon, name);
+  };
+
   /** Fetch a course and everything on it from OSM. */
-  S.loadOsmCourse = async function (type, id, onStatus) {
+  // bb ([south, west, north, east], e.g. from a search result) lets the
+  // course and everything on it come back in one request instead of two.
+  S.loadOsmCourse = async function (type, id, onStatus, bb) {
     const t = { way: 'way', relation: 'rel', node: 'node', w: 'way', r: 'rel', n: 'node' }[type] || type;
+    const full = { way: 'way', rel: 'relation', node: 'node' }[t];
+    const bodyQuery = (b, withSelf) => {
+      const bbox = b.map((v) => v.toFixed(6)).join(',');
+      return `[out:json][timeout:45][bbox:${bbox}];
+(
+  ${withSelf ? `${t}(${id});` : ''}
+  nwr[golf];
+  nwr[natural~"^(water|wood|scrub|heath|grassland|sand|wetland|tree_row|tree|stone|rock)$"];
+  nwr[landuse~"^(forest|meadow)$"];
+  way[highway~"^(path|footway|track|service|cycleway|bridleway)$"];
+  way[waterway];
+  way[building][building!~"^(house|residential|detached|semidetached_house|terrace|apartments|garage|garages|shed|carport|roof)$"];
+  nwr[leisure=miniature_golf];
+  node[amenity=toilets];
+);
+out geom;`;
+    };
+    const pad = (b, p) => [b[0] - p, b[1] - p, b[2] + p, b[3] + p];
+    const build = (el, body) => {
+      body.elements = body.elements.filter((e) => !(e.type === el.type && e.id === el.id));
+      body.elements.unshift(el);
+      const course = S.fromOverpass(body, { type: el.type, id: el.id });
+      if (el.type === 'node') course.boundary = null;
+      return course;
+    };
+    if (bb && full !== 'node' && bb.every(isFinite) && bb[2] - bb[0] < 0.2 && bb[3] - bb[1] < 0.3) {
+      onStatus && onStatus('Fetching the course from OpenStreetMap…');
+      const body = await overpass(bodyQuery(pad(bb, 0.0012), true));
+      const el = body.elements.find((e) => e.type === full && String(e.id) === String(id));
+      if (el && (el.geometry || el.members)) return build(el, body);
+      // Element not in that box after all: fall back to the two-step load.
+    }
     onStatus && onStatus('Fetching course outline from OpenStreetMap…');
     const head = await overpass(`[out:json][timeout:30];${t}(${id});out geom;`);
     const el = head.elements[0];
@@ -460,29 +507,11 @@
     } else {
       const g = geomOf(el);
       const pts = g.coords || [].concat(...g.rings);
-      const bb = G.bbox([pts]);
-      const pad = 0.0012;
-      b = [bb[1] - pad, bb[0] - pad, bb[3] + pad, bb[2] + pad];
+      const bx = G.bbox([pts]);
+      b = pad([bx[1], bx[0], bx[3], bx[2]], 0.0012);
     }
     onStatus && onStatus('Fetching fairways, greens, bunkers and hazards…');
-    const bbox = b.map((v) => v.toFixed(6)).join(',');
-    const q = `[out:json][timeout:45][bbox:${bbox}];
-(
-  nwr[golf];
-  nwr[natural~"^(water|wood|scrub|heath|grassland|sand|wetland|tree_row|tree|stone|rock)$"];
-  nwr[landuse~"^(forest|meadow)$"];
-  way[highway~"^(path|footway|track|service|cycleway|bridleway)$"];
-  way[waterway];
-  way[building][building!~"^(house|residential|detached|semidetached_house|terrace|apartments|garage|garages|shed|carport|roof)$"];
-  nwr[leisure=miniature_golf];
-  node[amenity=toilets];
-);
-out geom;`;
-    const body = await overpass(q);
-    body.elements.unshift(el);
-    const course = S.fromOverpass(body, { type: el.type, id: el.id });
-    if (el.type === 'node') course.boundary = null;
-    return course;
+    return build(el, await overpass(bodyQuery(b, false)));
   };
 
   // --------------------------------------------------------------- Nominatim
@@ -498,6 +527,7 @@ out geom;`;
       isGolf: r.type === 'golf_course' || /golf/i.test(r.display_name),
       center: [parseFloat(r.lon), parseFloat(r.lat)],
       osm: { type: r.osm_type, id: r.osm_id },
+      bb: r.boundingbox ? [+r.boundingbox[0], +r.boundingbox[2], +r.boundingbox[1], +r.boundingbox[3]] : null,
       golfCourse: r.category === 'leisure' && r.type === 'golf_course',
     })).sort((a, b) => b.isGolf - a.isGolf);
   };
