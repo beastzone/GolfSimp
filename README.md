@@ -14,7 +14,7 @@ It is plain HTML/JS with no build step. Serve the folder and open `index.html`:
 python3 -m http.server 8000   # then http://localhost:8000
 ```
 
-Opening `index.html` straight from disk also works. Leaflet loads from unpkg, so the map needs internet access. The built-in demo course (synthetic data) works offline.
+Opening `index.html` straight from disk also works. Leaflet loads from unpkg, so the map needs internet access. **Load demo course** fetches a real, fully mapped course from OpenStreetMap (TPC Sawgrass, Pebble Beach, Torrey Pines, Bethpage Black or the Old Course, whichever is mapped hole by hole first), so it lines up with the satellite image. Offline it shows a made-up sample layout instead, with the satellite overlay disabled; `?demo=sample` opens that sample directly.
 
 Useful URL parameters: `?osm=way/123456` loads an OSM golf course directly; `?view=course` or `?view=hole` opens a tab.
 
@@ -67,7 +67,7 @@ Every change can be undone with **Undo** or Ctrl/Cmd+Z.
 - `js/sources.js` – Overpass, Nominatim and OpenGolfAPI clients, OSM tag classification, import/export
 - `js/render.js` – SVG renderers for the course and hole views
 - `js/detect.js` – tap-to-detect: region growing on Esri imagery, contour tracing
-- `js/demo.js` – synthetic 9-hole demo course in Overpass format
+- `js/demo.js` – made-up 9-hole sample course (offline fallback and tests), in Overpass format
 - `js/app.js` – UI, Leaflet map, tracing tools
 
 Data © OpenStreetMap contributors (ODbL). OpenGolfAPI data is ODbL (source=OpenGolf). Imagery © Esri, Maxar, Earthstar Geographics.

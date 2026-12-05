@@ -52,6 +52,20 @@
   }
 
   // ----------------------------------------------------------- course state
+  const isSample = (c) => !!c && /synthetic|sample layout/i.test(c.source || '');
+  /** The made-up sample is not anywhere real: keep imagery overlays off. */
+  function syncSampleControls() {
+    const sample = isSample(state.course);
+    ['#c-sat', '#h-sat'].forEach((sel) => {
+      const el = $(sel);
+      if (!el) return;
+      if (sample && el.checked) el.checked = false;
+      el.disabled = sample;
+      el.parentElement.title = sample ? 'The offline sample is made up, so there is no real satellite image to compare it with' : '';
+    });
+    if (typeof syncOverlayControls === 'function') syncOverlayControls();
+  }
+
   function setCourse(c, opts) {
     opts = opts || {};
     state.course = c;
@@ -64,6 +78,7 @@
     state.prep = null;
     persist();
     $('#course-title').textContent = c.name;
+    syncSampleControls();
     drawMapCourse();
     if (opts.fit !== false) fitMapToCourse();
     if (state.view === 'course') renderCourse();
@@ -422,6 +437,51 @@
       status(list.length ? `${list.length} course(s) found` : 'No golf courses mapped here');
       showResults(list.map((c) => ({ source: 'osm', name: c.name, detail: `OSM ${c.type} ${c.id}`, center: c.center, osm: { type: c.type, id: c.id }, osmCourse: true })));
     } catch (e) { status(e.message, 'error'); }
+  }
+
+  // ----------------------------------------------------------- demo
+  // The demo is a real course fetched live from OpenStreetMap, so it sits on
+  // the real satellite image. Several famous courses are tried and the first
+  // one mapped hole by hole wins. Offline, a made-up sample layout is shown
+  // instead (with the satellite overlay switched off, as it matches nothing).
+  const DEMO_COURSES = [
+    { name: 'TPC Sawgrass (Stadium Course)', lat: 30.1975, lon: -81.3946, match: 'Stadium' },
+    { name: 'Pebble Beach Golf Links', lat: 36.5680, lon: -121.9500, match: 'Pebble Beach' },
+    { name: 'Torrey Pines (South)', lat: 32.9010, lon: -117.2450, match: 'South' },
+    { name: 'Bethpage Black', lat: 40.7450, lon: -73.4550, match: 'Black' },
+    { name: 'Old Course, St Andrews', lat: 56.3435, lon: -2.8030, match: 'Old' },
+  ];
+
+  /** startup: load quietly in the background and never replace a course
+   * the user opened in the meantime. */
+  async function loadDemo(startup) {
+    const before = state.course;
+    const untouched = () => !startup || state.course === before;
+    status('Loading a real course from OpenStreetMap…', 'busy');
+    try {
+      // One request counts mapped holes around every candidate.
+      const q = '[out:json][timeout:25];' + DEMO_COURSES.map((d) => `way[golf=hole](around:1500,${d.lat},${d.lon});out count;`).join('');
+      const counts = (await S.overpass(q)).elements.map((e) => +((e.tags && (e.tags.ways || e.tags.total)) || 0));
+      let best = counts.findIndex((n) => n >= 9);
+      if (best < 0) best = counts.indexOf(Math.max(...counts));
+      const d = DEMO_COURSES[best];
+      status('Loading ' + d.name + '…', 'busy');
+      const near = await S.courseNear(d.lat, d.lon, d.match);
+      if (!near) throw new Error('not found');
+      const c = await S.loadOsmCourse(near.type, near.id, (m) => status(m, 'busy'));
+      if (!untouched()) return status('');
+      setCourse(c, { fit: true });
+      status(`Demo: ${c.name}, ${c.holes.length} holes from OpenStreetMap. Turn on Satellite to compare.`);
+      if (!startup) show('course');
+      return true;
+    } catch (e) {
+      console.warn('Demo: falling back to the offline sample', e);
+      if (!untouched()) return status('');
+      setCourse(Demo.course(), { fit: true });
+      if (!startup) show('course');
+      status('Couldn’t reach OpenStreetMap, so this is a made-up sample layout (it isn’t a real place). Try “Load demo course” again later for a real one.', 'error');
+      return false;
+    }
   }
 
   // ----------------------------------------------------------- tracing
@@ -1049,7 +1109,7 @@
     $$('.tab').forEach((t) => t.addEventListener('click', () => show(t.dataset.view)));
     $('#search-form').addEventListener('submit', (e) => { e.preventDefault(); doSearch($('#search-input').value); });
     $('#btn-inview').onclick = coursesInView;
-    $('#btn-demo').onclick = () => { setCourse(Demo.course()); status('Demo course loaded (synthetic data)'); show('course'); };
+    $('#btn-demo').onclick = () => loadDemo();
     $$('.tool').forEach((b) => b.addEventListener('click', () => setTool(b.dataset.tool)));
     $('#btn-finish').onclick = finishDraft;
     $('#btn-undo').onclick = () => { state.draft.pop(); drawDraft(); };
@@ -1145,10 +1205,13 @@
     if (params.get('osm')) {
       const [type, id] = params.get('osm').split('/');
       loadOsm(type, id).catch((e) => status(e.message, 'error'));
-    } else if (restored && restored.features) {
+    } else if (params.get('demo') === 'sample') {
+      setCourse(Demo.course(), { fit: true });
+    } else if (restored && restored.features && !isSample(restored)) {
       setCourse(restored);
     } else {
-      setCourse(Demo.course(), { fit: true });
+      // First visit (or the old made-up demo was saved): show a real course.
+      loadDemo(true);
     }
     const v = params.get('view');
     if (v) show(v);

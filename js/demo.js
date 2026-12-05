@@ -139,7 +139,7 @@
     const boundary = G.chaikin(padded, 3, true);
     els.unshift({ type: 'way', id: 999999, nodes: boundary.map((_, i) => i).concat([0]),
       geometry: boundary.concat([boundary[0]]).map(ll),
-      tags: { leisure: 'golf_course', name: 'Maple Hollow Golf Club (demo)' } });
+      tags: { leisure: 'golf_course', name: 'Sample Course (offline, made up)' } });
 
     // Scattered trees away from the playing corridors.
     const bb = G.bbox([boundary]);
@@ -159,7 +159,7 @@
     overpassJSON: build,
     course: () => {
       const c = S.fromOverpass(build());
-      c.source = 'Demo (synthetic data)';
+      c.source = 'Offline sample layout (made up, not a real place)';
       return c;
     },
   };
