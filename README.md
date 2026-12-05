@@ -1,1 +1,48 @@
 # GolfSimp
+
+A static web app that turns golf course data into illustrated maps:
+
+- **Course view**: the whole property in a flat, illustrated style. Woods, rough corridors, fairways, greens, tees, bunkers, fescue, water, cart paths, buildings, numbered hole badges and labels such as Clubhouse or Driving Range. Pan and zoom, with an optional Esri satellite underlay.
+- **Hole view**: each hole rotated to play from bottom to top inside a tapered hole perimeter. It adds striped fairways and greens, sand textures, edge trees, the flag and tee marker, an aim line, 100/150/200/250-yard markers, and callouts (Green, Bunker, Fairway, Tee Box, Creek, Cart Path, Tree…). A summary panel lists the hole's polygons, lines and points.
+- **Find & trace**: search courses, list the courses in the current map view, or trace a course yourself over Esri World Imagery. Tracing works for filling gaps in OpenStreetMap or for courses that are not mapped at all.
+
+## Run it
+
+It is plain HTML/JS with no build step. Serve the folder and open `index.html`:
+
+```sh
+python3 -m http.server 8000   # then http://localhost:8000
+```
+
+Opening `index.html` straight from disk also works. Leaflet loads from unpkg, so the map needs internet access. The built-in demo course (synthetic data) works offline.
+
+Useful URL parameters: `?osm=way/123456` loads an OSM golf course directly; `?view=course` or `?view=hole` opens a tab.
+
+## Data sources
+
+| Source | Used for |
+| --- | --- |
+| OpenStreetMap via **Overpass API** | Course geometry: `leisure=golf_course`, `golf=hole/tee/fairway/green/bunker/rough/water_hazard/cartpath/pin/driving_range`, `natural=wood/water/scrub/tree`, waterways, buildings… |
+| **Nominatim** | Name search |
+| **OpenGolfAPI** | Course search and scorecards (par and handicap per hole). Records carry `osm_id` and latitude/longitude, which are used to find the OSM geometry. Hole data from `/v1/courses/:id/holes` is read leniently. If it carries tee/green coordinates, those become hole lines. |
+| **Esri World Imagery** | Satellite basemap for tracing, and an optional underlay in both views |
+
+The OpenGolfAPI search route is not in its published schema, so the app tries several common shapes. Set the base URL (and an API key, if needed) under **Data sources**.
+
+Hole views need hole lines (`golf=hole`: a line from tee to green, with `ref`/`par`/`handicap` tags). Where OSM lacks them, draw them with the **Hole line** tool: tap the tee, any dogleg points, then the green.
+
+## Import / export
+
+- Import a GolfSimp JSON, Overpass JSON, GeoJSON (with a `kind` property or OSM `golf=*` tags), or an OpenGolfAPI course record.
+- Export the course as GolfSimp JSON or GeoJSON, and either view as SVG or PNG. PNG leaves out the satellite tiles.
+- The last course is kept in `localStorage`.
+
+## Files
+
+- `js/geo.js` – projection and geometry (buffers, smoothing, ring assembly)
+- `js/sources.js` – Overpass, Nominatim and OpenGolfAPI clients, OSM tag classification, import/export
+- `js/render.js` – SVG renderers for the course and hole views
+- `js/demo.js` – synthetic 9-hole demo course in Overpass format
+- `js/app.js` – UI, Leaflet map, tracing tools
+
+Data © OpenStreetMap contributors (ODbL). OpenGolfAPI data is ODbL (source=OpenGolf). Imagery © Esri, Maxar, Earthstar Geographics.

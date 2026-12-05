@@ -1,0 +1,495 @@
+/* GolfSimp — data sources: OpenStreetMap (Overpass + Nominatim),
+ * OpenGolfAPI, and file import. Everything is turned into one course model:
+ *
+ * { version, name, source, osm:{type,id}|null, center:[lon,lat],
+ *   boundary: [[ [lon,lat],... ], ...] | null,     // rings, even-odd
+ *   features: [{ id, kind, type:'polygon'|'line'|'point', rings|coords|coord, tags }],
+ *   holes: [{ ref, par, handicap, name, path:[[lon,lat],...], yards }],
+ *   pois: [{ label, coord:[lon,lat] }],
+ *   scorecard: [{ hole, par, handicap }] | null, meta:{} }
+ */
+(function () {
+  'use strict';
+  const S = {};
+
+  S.settings = {
+    overpass: ['https://overpass-api.de/api/interpreter', 'https://overpass.kumi.systems/api/interpreter'],
+    nominatim: 'https://nominatim.openstreetmap.org',
+    ogaBase: 'https://api.opengolfapi.org',
+    ogaKey: '',
+    ogaEnabled: true,
+  };
+
+  // ---------------------------------------------------------------- classify
+  const FESCUE = /^(scrub|heath|grassland|fell|tundra)$/;
+
+  /** Map OSM tags to a GolfSimp feature kind, or null to drop it. */
+  S.classify = function (t, closed) {
+    if (t.leisure === 'golf_course') return 'course';
+    const g = t.golf;
+    if (g) {
+      switch (g) {
+        case 'hole': return 'hole';
+        case 'fairway': return 'fairway';
+        case 'green': return 'green';
+        case 'tee': return 'tee';
+        case 'bunker': return 'bunker';
+        case 'rough': return 'rough';
+        case 'water_hazard':
+        case 'lateral_water_hazard': return closed ? 'water' : 'creek';
+        case 'cartpath':
+        case 'path': return closed && t.area === 'yes' ? null : 'cartpath';
+        case 'driving_range': return closed ? 'range' : null;
+        case 'clubhouse': return closed ? 'building' : 'poi';
+        case 'pin': return 'pin';
+        case 'native':
+        case 'native_area':
+        case 'fescue': return 'fescue';
+        case 'practice':
+        case 'putting_green': return closed ? 'green' : null;
+        default: break;
+      }
+    }
+    if (t.bridge && t.bridge !== 'no' && t.highway) return 'bridge';
+    const n = t.natural;
+    if (n) {
+      if (n === 'water') return closed ? 'water' : null;
+      if (n === 'wood') return closed ? 'woods' : null;
+      if (n === 'tree') return 'tree';
+      if (n === 'tree_row') return 'treerow';
+      if (n === 'sand' || n === 'beach') return closed ? 'bunker' : null;
+      if (n === 'wetland') return closed ? 'water' : null;
+      if (n === 'stone' || n === 'rock') return 'rock';
+      if (FESCUE.test(n)) return closed ? 'fescue' : null;
+    }
+    if (t.landuse === 'forest') return closed ? 'woods' : null;
+    if (t.landuse === 'meadow') return closed ? 'fescue' : null;
+    if (t.waterway) return (t.waterway === 'riverbank' && closed) ? 'water' : 'creek';
+    if (t.highway && /^(path|footway|track|service|cycleway|bridleway)$/.test(t.highway)) return 'cartpath';
+    if (t.building) return closed ? 'building' : null;
+    if (t.leisure === 'miniature_golf') return closed ? 'range' : 'poi';
+    if (t.amenity === 'toilets') return 'poi';
+    return null;
+  };
+
+  const POLY_KINDS = new Set(['fairway', 'green', 'tee', 'bunker', 'rough', 'water', 'range', 'building', 'fescue', 'woods']);
+  const LINE_KINDS = new Set(['creek', 'cartpath', 'treerow', 'bridge']);
+  S.POLY_KINDS = POLY_KINDS;
+  S.LINE_KINDS = LINE_KINDS;
+
+  function poiLabel(t) {
+    if (t.golf === 'clubhouse') return 'CLUBHOUSE';
+    if (t.golf === 'driving_range') return 'DRIVING RANGE';
+    if (t.leisure === 'miniature_golf') return 'MINI GOLF';
+    if (t.amenity === 'toilets') return 'RESTROOMS';
+    if (t.amenity === 'restaurant') return (t.name || 'RESTAURANT').toUpperCase();
+    return null;
+  }
+
+  // ---------------------------------------------------------------- Overpass
+  function geomOf(el) {
+    if (el.type === 'node') return { type: 'point', coord: [el.lon, el.lat] };
+    if (el.type === 'way' && el.geometry) {
+      const c = el.geometry.map((g) => [g.lon, g.lat]);
+      const closed = c.length > 3 && (el.nodes ? el.nodes[0] === el.nodes[el.nodes.length - 1]
+        : (c[0][0] === c[c.length - 1][0] && c[0][1] === c[c.length - 1][1]));
+      return { type: closed ? 'ring' : 'line', coords: c };
+    }
+    if (el.type === 'relation' && el.members) {
+      const outer = [], inner = [];
+      for (const m of el.members) {
+        if (m.type !== 'way' || !m.geometry) continue;
+        const c = m.geometry.filter(Boolean).map((g) => [g.lon, g.lat]);
+        (m.role === 'inner' ? inner : outer).push(c);
+      }
+      const rings = G.joinWays(outer).concat(G.joinWays(inner));
+      return rings.length ? { type: 'multi', rings } : null;
+    }
+    return null;
+  }
+
+  /** Build a course model from Overpass JSON (elements with `out geom`). */
+  S.fromOverpass = function (json, want) {
+    const els = (json && json.elements) || [];
+    let courseEl = null;
+    const courses = els.filter((e) => e.tags && e.tags.leisure === 'golf_course');
+    if (want) courseEl = courses.find((e) => e.type === want.type && String(e.id) === String(want.id));
+    if (!courseEl && courses.length) {
+      courseEl = courses.map((e) => ({ e, g: geomOf(e) }))
+        .filter((x) => x.g && x.g.type !== 'point')
+        .sort((a, b) => ringArea(b.g) - ringArea(a.g))[0];
+      courseEl = courseEl ? courseEl.e : courses[0];
+    }
+    const course = {
+      version: 1,
+      name: (courseEl && courseEl.tags && courseEl.tags.name) || 'Golf course',
+      source: 'OpenStreetMap',
+      osm: courseEl ? { type: courseEl.type, id: courseEl.id } : null,
+      center: null, boundary: null, features: [], holes: [], pois: [], scorecard: null, meta: {},
+    };
+    if (courseEl) {
+      const g = geomOf(courseEl);
+      if (g && g.type === 'ring') course.boundary = [g.coords];
+      if (g && g.type === 'multi') course.boundary = g.rings;
+      if (courseEl.tags.website) course.meta.website = courseEl.tags.website;
+    }
+    const inBoundary = (pt) => !course.boundary || G.pipRings(pt, course.boundary);
+    const seen = new Set();
+    for (const el of els) {
+      if (!el.tags || el === courseEl) continue;
+      const key = el.type + el.id;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const g = geomOf(el);
+      if (!g) continue;
+      const closed = g.type === 'ring' || g.type === 'multi';
+      const t = el.tags;
+      let kind = S.classify(t, closed && t.golf !== 'hole');
+      if (!kind || kind === 'course') continue;
+      const label = poiLabel(t);
+      const id = el.type[0] + el.id;
+
+      if (kind === 'hole') {
+        const coords = g.coords || (g.rings && g.rings[0]);
+        if (!coords || coords.length < 2) continue;
+        course.holes.push({
+          ref: parseInt(t.ref, 10) || null,
+          par: parseInt(t.par, 10) || null,
+          handicap: parseInt(t.handicap, 10) || null,
+          name: t.name || '',
+          yards: parseInt(t.dist, 10) || null,
+          path: coords,
+        });
+        continue;
+      }
+      if (kind === 'pin') { course.features.push({ id, kind, type: 'point', coord: g.coord || g.coords[0], tags: t }); continue; }
+
+      // Non-golf features are kept only when they sit on the course.
+      const rep = g.coord || (g.type === 'line' ? g.coords[Math.floor(g.coords.length / 2)] : G.centroid((g.coords || g.rings[0])));
+      if (!t.golf && !inBoundary(rep)) continue;
+
+      if (label) course.pois.push({ label, coord: rep });
+      if (kind === 'poi') continue;
+
+      if (g.type === 'point') {
+        if (kind === 'tree' || kind === 'rock') course.features.push({ id, kind, type: 'point', coord: g.coord, tags: t });
+        continue;
+      }
+      if (POLY_KINDS.has(kind) && closed) {
+        course.features.push({ id, kind, type: 'polygon', rings: g.rings || [g.coords], tags: t });
+      } else if (LINE_KINDS.has(kind) || !closed) {
+        if (!g.coords) continue;
+        if (kind === 'woods' || kind === 'fescue') continue;
+        course.features.push({ id, kind: POLY_KINDS.has(kind) ? 'cartpath' : kind, type: 'line', coords: g.coords, tags: t });
+      }
+    }
+    S.finalize(course);
+    return course;
+  };
+
+  function ringArea(g) {
+    if (g.type === 'ring') return Math.abs(G.area(g.coords));
+    if (g.type === 'multi') return g.rings.reduce((s, r) => s + Math.abs(G.area(r)), 0);
+    return 0;
+  }
+
+  /** Common post-processing: centre, hole numbering, scorecard merge. */
+  S.finalize = function (course) {
+    const pts = [];
+    if (course.boundary) course.boundary.forEach((r) => pts.push(...r));
+    else {
+      course.features.forEach((f) => {
+        if (f.rings) pts.push(...f.rings[0]); else if (f.coords) pts.push(...f.coords); else if (f.coord) pts.push(f.coord);
+      });
+      course.holes.forEach((h) => pts.push(...h.path));
+    }
+    if (pts.length) {
+      const b = G.bbox([pts]);
+      course.center = [(b[0] + b[2]) / 2, (b[1] + b[3]) / 2];
+    } else if (!course.center) course.center = [0, 0];
+
+    // Holes: one per number (OSM sometimes maps several tee variants).
+    const byRef = new Map();
+    let next = 1;
+    const sorted = course.holes.slice().sort((a, b) => (a.ref || 999) - (b.ref || 999));
+    for (const h of sorted) {
+      let r = h.ref;
+      if (!r || byRef.has(r)) { while (byRef.has(next)) next++; r = h.ref && byRef.has(h.ref) ? null : next; }
+      if (r == null) continue;
+      h.ref = r;
+      byRef.set(r, h);
+    }
+    course.holes = [...byRef.values()].sort((a, b) => a.ref - b.ref);
+    S.mergeScorecard(course);
+    return course;
+  };
+
+  S.mergeScorecard = function (course) {
+    if (!course.scorecard) return;
+    for (const h of course.holes) {
+      const sc = course.scorecard.find((s) => s.hole === h.ref);
+      if (!sc) continue;
+      if (!h.par && sc.par) h.par = sc.par;
+      if (!h.handicap && sc.handicap) h.handicap = sc.handicap;
+      if (!h.yards && sc.yards) h.yards = sc.yards;
+    }
+  };
+
+  async function overpass(query) {
+    let lastErr = null;
+    for (const url of S.settings.overpass) {
+      try {
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: 'data=' + encodeURIComponent(query),
+        });
+        if (!res.ok) throw new Error('Overpass ' + res.status + ' from ' + new URL(url).host);
+        return await res.json();
+      } catch (e) { lastErr = e; }
+    }
+    throw lastErr || new Error('Overpass unavailable');
+  }
+  S.overpass = overpass;
+
+  /** Golf courses inside a lat/lon box: [{type,id,name,center:[lon,lat]}] */
+  S.coursesInBBox = async function (s, w, n, e) {
+    const q = `[out:json][timeout:25];nwr[leisure=golf_course](${s},${w},${n},${e});out center tags;`;
+    const json = await overpass(q);
+    return json.elements.map((el) => ({
+      type: el.type, id: el.id,
+      name: (el.tags && el.tags.name) || 'Unnamed golf course',
+      center: el.center ? [el.center.lon, el.center.lat] : [el.lon, el.lat],
+    }));
+  };
+
+  /** Nearest golf course to a point, preferring a name match. */
+  S.courseNear = async function (lat, lon, name) {
+    const q = `[out:json][timeout:25];nwr[leisure=golf_course](around:2500,${lat},${lon});out center tags;`;
+    const json = await overpass(q);
+    const list = json.elements.map((el) => ({
+      type: el.type, id: el.id, name: (el.tags && el.tags.name) || '',
+      center: el.center ? [el.center.lon, el.center.lat] : [el.lon, el.lat],
+    }));
+    if (!list.length) return null;
+    const norm = (s) => (s || '').toLowerCase().replace(/golf|club|course|country|the|&|and|[^a-z0-9]/g, '');
+    const nn = norm(name);
+    list.forEach((c) => {
+      c.score = G.haversine(c.center, [lon, lat]);
+      if (nn && norm(c.name) && (norm(c.name).includes(nn) || nn.includes(norm(c.name)))) c.score -= 5000;
+    });
+    return list.sort((a, b) => a.score - b.score)[0];
+  };
+
+  /** Fetch a course and everything on it from OSM. */
+  S.loadOsmCourse = async function (type, id, onStatus) {
+    const t = { way: 'way', relation: 'rel', node: 'node', w: 'way', r: 'rel', n: 'node' }[type] || type;
+    onStatus && onStatus('Fetching course outline from OpenStreetMap…');
+    const head = await overpass(`[out:json][timeout:60];${t}(${id});out geom;`);
+    const el = head.elements[0];
+    if (!el) throw new Error('OSM element not found');
+    let b;
+    if (el.type === 'node') {
+      // A course mapped as a single point: search a 1.2 km box around it.
+      const d = 0.011;
+      b = [el.lat - d, el.lon - d / Math.cos(el.lat * G.D2R), el.lat + d, el.lon + d / Math.cos(el.lat * G.D2R)];
+    } else {
+      const g = geomOf(el);
+      const pts = g.coords || [].concat(...g.rings);
+      const bb = G.bbox([pts]);
+      const pad = 0.0012;
+      b = [bb[1] - pad, bb[0] - pad, bb[3] + pad, bb[2] + pad];
+    }
+    onStatus && onStatus('Fetching fairways, greens, bunkers and hazards…');
+    const bbox = b.map((v) => v.toFixed(6)).join(',');
+    const q = `[out:json][timeout:90][bbox:${bbox}];
+(
+  nwr[golf];
+  nwr[natural~"^(water|wood|scrub|heath|grassland|sand|wetland|tree_row|tree|stone|rock)$"];
+  nwr[landuse~"^(forest|meadow)$"];
+  way[highway~"^(path|footway|track|service|cycleway|bridleway)$"];
+  way[waterway];
+  nwr[building];
+  nwr[leisure=miniature_golf];
+  node[amenity=toilets];
+);
+out geom;`;
+    const body = await overpass(q);
+    body.elements.unshift(el);
+    const course = S.fromOverpass(body, { type: el.type, id: el.id });
+    if (el.type === 'node') course.boundary = null;
+    return course;
+  };
+
+  // --------------------------------------------------------------- Nominatim
+  S.searchNominatim = async function (q) {
+    const url = `${S.settings.nominatim}/search?format=jsonv2&limit=12&extratags=1&q=${encodeURIComponent(q)}`;
+    const res = await fetch(url, { headers: { Accept: 'application/json' } });
+    if (!res.ok) throw new Error('Nominatim ' + res.status);
+    const list = await res.json();
+    return list.map((r) => ({
+      source: 'osm',
+      name: r.name || r.display_name.split(',')[0],
+      detail: r.display_name,
+      isGolf: r.type === 'golf_course' || /golf/i.test(r.display_name),
+      center: [parseFloat(r.lon), parseFloat(r.lat)],
+      osm: { type: r.osm_type, id: r.osm_id },
+      golfCourse: r.category === 'leisure' && r.type === 'golf_course',
+    })).sort((a, b) => b.isGolf - a.isGolf);
+  };
+
+  // -------------------------------------------------------------- OpenGolfAPI
+  // The public schema (github.com/opengolfapi/schema) documents the course
+  // record (id, name, latitude, longitude, osm_id, scorecard[{hole,par,
+  // handicap_index}]) and /v1/courses/:id/{holes,tees}. The search route is
+  // not documented, so a few common shapes are tried; the base URL is set in
+  // Settings.
+  async function ogaGet(path) {
+    const base = S.settings.ogaBase.replace(/\/$/, '');
+    const headers = { Accept: 'application/json' };
+    if (S.settings.ogaKey) { headers['X-API-Key'] = S.settings.ogaKey; headers.Authorization = 'Bearer ' + S.settings.ogaKey; }
+    const res = await fetch(base + path, { headers });
+    if (!res.ok) throw new Error('OpenGolfAPI ' + res.status + ' ' + path);
+    return res.json();
+  }
+  const listOf = (j) => Array.isArray(j) ? j : (j && (j.data || j.courses || j.results || j.items)) || [];
+
+  S.ogaSearch = async function (q) {
+    const e = encodeURIComponent(q);
+    const tries = [`/v1/courses/search?q=${e}`, `/v1/courses?search=${e}`, `/v1/courses?q=${e}`, `/v1/courses?name=${e}`];
+    let lastErr;
+    for (const p of tries) {
+      try {
+        const list = listOf(await ogaGet(p));
+        if (list.length) return list.map(S.ogaNormalize).filter(Boolean);
+      } catch (err) { lastErr = err; }
+    }
+    if (lastErr) throw lastErr;
+    return [];
+  };
+
+  S.ogaNormalize = function (c) {
+    if (!c) return null;
+    const lat = parseFloat(c.latitude ?? c.lat ?? (c.location && c.location.lat));
+    const lon = parseFloat(c.longitude ?? c.lon ?? c.lng ?? (c.location && (c.location.lon ?? c.location.lng)));
+    const sc = (c.scorecard || []).map((s) => ({
+      hole: parseInt(s.hole ?? s.number, 10), par: parseInt(s.par, 10) || null,
+      handicap: parseInt(s.handicap_index ?? s.handicap, 10) || null,
+      yards: parseInt(s.yards ?? s.yardage, 10) || null,
+    })).filter((s) => s.hole);
+    return {
+      source: 'opengolfapi', id: c.id, name: c.name || 'Course',
+      detail: [c.city, c.state, c.country].filter(Boolean).join(', '),
+      center: isFinite(lat) && isFinite(lon) ? [lon, lat] : null,
+      osm: S.parseOsmId(c.osm_id), scorecard: sc.length ? sc : null,
+      holesCount: c.holes, par: c.par, raw: c, isGolf: true,
+    };
+  };
+
+  S.parseOsmId = function (v) {
+    if (v == null || v === '') return null;
+    const m = String(v).match(/(node|way|relation|[nwr])\s*[/:]?\s*(\d+)/i);
+    if (m) return { type: { n: 'node', w: 'way', r: 'relation' }[m[1][0].toLowerCase()], id: m[2] };
+    if (/^\d+$/.test(String(v))) return { type: 'way', id: String(v), guess: true };
+    return null;
+  };
+
+  /** Hole data from /v1/courses/:id/holes, read leniently. Holes that carry
+   * tee and green coordinates become hole lines. */
+  S.ogaHoles = async function (id) {
+    const j = await ogaGet(`/v1/courses/${encodeURIComponent(id)}/holes`);
+    return S.ogaParseHoles(listOf(j).length ? listOf(j) : (j.holes || []));
+  };
+
+  S.ogaParseHoles = function (list) {
+    const pt = (o, pre) => {
+      if (!o) return null;
+      const lat = o[pre + '_lat'] ?? o[pre + '_latitude'] ?? (o[pre] && (o[pre].lat ?? o[pre].latitude));
+      const lon = o[pre + '_lon'] ?? o[pre + '_lng'] ?? o[pre + '_longitude'] ?? (o[pre] && (o[pre].lon ?? o[pre].lng ?? o[pre].longitude));
+      return lat != null && lon != null ? [parseFloat(lon), parseFloat(lat)] : null;
+    };
+    const card = [], holes = [];
+    for (const h of list) {
+      const n = parseInt(h.hole ?? h.number ?? h.hole_number, 10);
+      if (!n) continue;
+      const par = parseInt(h.par, 10) || null;
+      const hcp = parseInt(h.handicap_index ?? h.handicap ?? h.hcp, 10) || null;
+      const yards = parseInt(h.yards ?? h.yardage ?? h.distance, 10) || null;
+      card.push({ hole: n, par, handicap: hcp, yards });
+      const tee = pt(h, 'tee'), green = pt(h, 'green') || pt(h, 'pin');
+      if (tee && green) holes.push({ ref: n, par, handicap: hcp, yards, name: '', path: [tee, green] });
+    }
+    return { scorecard: card, holes };
+  };
+
+  // ------------------------------------------------------------------ import
+  /** Accepts GolfSimp JSON, Overpass JSON, GeoJSON or an OpenGolfAPI record. */
+  S.importJSON = function (j) {
+    if (j && j.version && Array.isArray(j.features) && Array.isArray(j.holes)) return { course: j };
+    if (j && Array.isArray(j.elements)) return { course: S.fromOverpass(j) };
+    if (j && j.type === 'FeatureCollection') return { course: S.fromGeoJSON(j) };
+    const rec = j && (j.course || j.data || j);
+    if (rec && (rec.latitude != null || rec.scorecard)) return { oga: S.ogaNormalize(rec) };
+    throw new Error('Unrecognised file: expected GolfSimp, Overpass, GeoJSON or OpenGolfAPI JSON');
+  };
+
+  S.fromGeoJSON = function (fc) {
+    const els = [], pois = [];
+    let id = 1;
+    for (const f of fc.features || []) {
+      const p = f.properties || {};
+      const g = f.geometry;
+      if (!g) continue;
+      if (p.kind === 'poi' && g.type === 'Point') { pois.push({ label: p.label || p.name || 'POI', coord: g.coordinates }); continue; }
+      const tags = Object.assign({}, p);
+      if (p.kind && !S.classify(tags, g.type !== 'LineString')) Object.assign(tags, kindToTags(p.kind));
+      const ll = (c) => ({ lon: c[0], lat: c[1] });
+      if (g.type === 'Point') els.push({ type: 'node', id: id++, lon: g.coordinates[0], lat: g.coordinates[1], tags });
+      else if (g.type === 'LineString') els.push({ type: 'way', id: id++, geometry: g.coordinates.map(ll), tags });
+      else if (g.type === 'Polygon') {
+        els.push({ type: 'relation', id: id++, tags: Object.assign({ type: 'multipolygon' }, tags),
+          members: g.coordinates.map((r, i) => ({ type: 'way', role: i ? 'inner' : 'outer', geometry: r.map(ll) })) });
+      } else if (g.type === 'MultiPolygon') {
+        els.push({ type: 'relation', id: id++, tags: Object.assign({ type: 'multipolygon' }, tags),
+          members: [].concat(...g.coordinates.map((poly) => poly.map((r, i) => ({ type: 'way', role: i ? 'inner' : 'outer', geometry: r.map(ll) })))) });
+      }
+    }
+    const c = S.fromOverpass({ elements: els });
+    // Labels derived from tagged features (e.g. a driving range) are already there.
+    pois.forEach((p) => {
+      if (!c.pois.some((q) => q.label === p.label && G.haversine(q.coord, p.coord) < 30)) c.pois.push(p);
+    });
+    c.source = 'GeoJSON';
+    if (fc.name) c.name = fc.name;
+    return c;
+  };
+
+  function kindToTags(kind) {
+    return ({
+      fairway: { golf: 'fairway' }, green: { golf: 'green' }, tee: { golf: 'tee' }, bunker: { golf: 'bunker' },
+      rough: { golf: 'rough' }, water: { natural: 'water' }, creek: { waterway: 'stream' }, woods: { natural: 'wood' },
+      fescue: { natural: 'scrub' }, cartpath: { golf: 'cartpath' }, building: { building: 'yes' },
+      range: { golf: 'driving_range' }, tree: { natural: 'tree' }, hole: { golf: 'hole' }, boundary: { leisure: 'golf_course' },
+      bridge: { highway: 'path', bridge: 'yes' }, rock: { natural: 'stone' },
+    })[kind] || {};
+  }
+  S.kindToTags = kindToTags;
+
+  S.toGeoJSON = function (course) {
+    const feats = [];
+    if (course.boundary) feats.push({ type: 'Feature', properties: { kind: 'boundary', leisure: 'golf_course', name: course.name }, geometry: { type: 'Polygon', coordinates: course.boundary } });
+    for (const f of course.features) {
+      const props = Object.assign({}, f.tags || {}, { kind: f.kind });
+      const geometry = f.type === 'polygon' ? { type: 'Polygon', coordinates: f.rings }
+        : f.type === 'line' ? { type: 'LineString', coordinates: f.coords } : { type: 'Point', coordinates: f.coord };
+      feats.push({ type: 'Feature', properties: props, geometry });
+    }
+    for (const h of course.holes) {
+      feats.push({ type: 'Feature', properties: { kind: 'hole', golf: 'hole', ref: String(h.ref), par: h.par ? String(h.par) : undefined, handicap: h.handicap ? String(h.handicap) : undefined }, geometry: { type: 'LineString', coordinates: h.path } });
+    }
+    for (const p of course.pois) feats.push({ type: 'Feature', properties: { kind: 'poi', label: p.label }, geometry: { type: 'Point', coordinates: p.coord } });
+    return { type: 'FeatureCollection', name: course.name, features: feats };
+  };
+
+  window.S = S;
+})();

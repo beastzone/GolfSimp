@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>GolfSimp — illustrated golf course maps</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="">
+  <link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="brand-flag"></span>GolfSimp</div>
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-view="map" role="tab">Find &amp; trace</button>
+      <button class="tab" data-view="course" role="tab">Course</button>
+      <button class="tab" data-view="hole" role="tab">Holes</button>
+    </nav>
+    <div class="course-title" id="course-title"></div>
+  </header>
+
+  <main>
+    <!-- ============================================================ MAP -->
+    <section class="view active" id="view-map">
+      <aside class="sidebar">
+        <div class="panel">
+          <h3>Find a course</h3>
+          <form id="search-form" class="row">
+            <input id="search-input" type="search" placeholder="Course name or town…" autocomplete="off">
+            <button type="submit" class="btn primary">Search</button>
+          </form>
+          <div class="row wrap">
+            <button class="btn" id="btn-inview">Courses in view</button>
+            <button class="btn" id="btn-demo">Load demo course</button>
+          </div>
+          <ul class="results" id="results"></ul>
+        </div>
+
+        <div class="panel">
+          <h3>Trace from satellite</h3>
+          <p class="hint">Fill gaps in OpenStreetMap, or map a course from scratch, by drawing over Esri imagery. Pick a tool, tap the map to add points, then press <b>Finish</b> (or tap the first point).</p>
+          <div class="tools" id="tools">
+            <button class="tool active" data-tool="select">Select</button>
+            <button class="tool" data-tool="hole" data-kind="line">Hole line</button>
+            <button class="tool" data-tool="fairway" style="--sw:#8dcb7b">Fairway</button>
+            <button class="tool" data-tool="green" style="--sw:#c9ebb8">Green</button>
+            <button class="tool" data-tool="tee" style="--sw:#c9ebb8">Tee</button>
+            <button class="tool" data-tool="bunker" style="--sw:#fbf8ea">Bunker</button>
+            <button class="tool" data-tool="water" style="--sw:#7fb1dc">Water</button>
+            <button class="tool" data-tool="fescue" style="--sw:#c4a566">Fescue</button>
+            <button class="tool" data-tool="woods" style="--sw:#1d4a2b">Woods</button>
+            <button class="tool" data-tool="rough" style="--sw:#2f7444">Rough</button>
+            <button class="tool" data-tool="boundary" style="--sw:#163c22">Boundary</button>
+            <button class="tool" data-tool="cartpath" data-kind="line" style="--sw:#a6b6a3">Cart path</button>
+            <button class="tool" data-tool="creek" data-kind="line" style="--sw:#5a8fbf">Creek</button>
+            <button class="tool" data-tool="tree" data-kind="point" style="--sw:#2c5a24">Tree</button>
+            <button class="tool" data-tool="label" data-kind="point">Label</button>
+          </div>
+          <div class="row wrap" id="draw-actions" hidden>
+            <button class="btn primary" id="btn-finish">Finish</button>
+            <button class="btn" id="btn-undo">Undo point</button>
+            <button class="btn" id="btn-cancel">Cancel</button>
+          </div>
+          <div id="selection" class="selection" hidden></div>
+          <div class="row wrap">
+            <button class="btn" id="btn-blank">New blank course here</button>
+            <button class="btn" id="btn-render">Render course →</button>
+          </div>
+        </div>
+
+        <div class="panel">
+          <h3>Import / export</h3>
+          <div class="row wrap">
+            <label class="btn file">Import JSON / GeoJSON<input type="file" id="file-import" accept=".json,.geojson,application/json" hidden></label>
+            <button class="btn" id="btn-export-json">Save course JSON</button>
+            <button class="btn" id="btn-export-geojson">Export GeoJSON</button>
+          </div>
+          <p class="hint">Import accepts a GolfSimp file, Overpass JSON, GeoJSON (with <code>kind</code> or OSM <code>golf=*</code> properties) or an OpenGolfAPI course record.</p>
+        </div>
+
+        <details class="panel">
+          <summary><h3>Data sources</h3></summary>
+          <label class="field">Overpass API endpoints (one per line)
+            <textarea id="set-overpass" rows="2"></textarea></label>
+          <label class="check"><input type="checkbox" id="set-oga-on"> Search OpenGolfAPI too (scorecards: par &amp; handicap)</label>
+          <label class="field">OpenGolfAPI base URL<input id="set-oga-base" type="url"></label>
+          <label class="field">OpenGolfAPI key (optional)<input id="set-oga-key" type="password" autocomplete="off"></label>
+          <label class="field">Load OpenGolfAPI course by id
+            <span class="row"><input id="oga-id" placeholder="course id"><button class="btn" id="btn-oga-id">Load</button></span></label>
+          <button class="btn" id="btn-save-settings">Save settings</button>
+        </details>
+      </aside>
+      <div class="map-wrap">
+        <div id="map"></div>
+        <div class="map-fallback" id="map-fallback" hidden>The map library could not load (offline?). Search, the demo course and import still work.</div>
+      </div>
+    </section>
+
+    <!-- ========================================================= COURSE -->
+    <section class="view" id="view-course">
+      <div class="toolbar">
+        <div class="stats" id="course-stats"></div>
+        <div class="spacer"></div>
+        <label class="check"><input type="checkbox" id="c-smooth" checked> Smooth</label>
+        <label class="check"><input type="checkbox" id="c-sat"> Satellite</label>
+        <input type="range" id="c-blend" min="0" max="1" step="0.05" value="0.55" title="Satellite blend">
+        <button class="btn" id="c-fit">Fit</button>
+        <button class="btn" id="c-svg">SVG</button>
+        <button class="btn" id="c-png">PNG</button>
+      </div>
+      <div class="canvas-wrap course-canvas">
+        <svg id="course-svg" xmlns="http://www.w3.org/2000/svg" preserveAspectRatio="xMidYMid meet"></svg>
+        <div class="empty" id="course-empty">Load a course from <b>Find &amp; trace</b>, or try the demo.</div>
+      </div>
+      <div class="legend" id="legend"></div>
+    </section>
+
+    <!-- =========================================================== HOLE -->
+    <section class="view" id="view-hole">
+      <div class="toolbar">
+        <button class="btn" id="h-prev" aria-label="Previous hole">‹</button>
+        <div class="chips" id="hole-chips"></div>
+        <button class="btn" id="h-next" aria-label="Next hole">›</button>
+        <div class="spacer"></div>
+        <label class="check"><input type="checkbox" id="h-labels" checked> Labels</label>
+        <label class="check"><input type="checkbox" id="h-yards" checked> Yardages</label>
+        <label class="check"><input type="checkbox" id="h-sat"> Satellite</label>
+        <input type="range" id="h-blend" min="0" max="1" step="0.05" value="0.55" title="Satellite blend">
+        <button class="btn" id="h-svg">SVG</button>
+        <button class="btn" id="h-png">PNG</button>
+      </div>
+      <div class="hole-stage">
+        <div class="hole-card">
+          <div class="hole-graphic">
+            <svg id="hole-svg" xmlns="http://www.w3.org/2000/svg" preserveAspectRatio="xMidYMid meet"></svg>
+          </div>
+          <div class="hole-info" id="hole-info"></div>
+        </div>
+        <div class="empty" id="hole-empty" hidden></div>
+      </div>
+    </section>
+  </main>
+
+  <div class="status" id="status" hidden></div>
+
+  <footer class="attrib">
+    Course data © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap contributors</a> (ODbL) ·
+    Scorecards: OpenGolfAPI (ODbL, source=OpenGolf) ·
+    Imagery © Esri, Maxar, Earthstar Geographics
+  </footer>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+  <script src="js/geo.js"></script>
+  <script src="js/sources.js"></script>
+  <script src="js/demo.js"></script>
+  <script src="js/render.js"></script>
+  <script src="js/app.js"></script>
+</body>
+</html>
