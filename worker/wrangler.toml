@@ -1,0 +1,7 @@
+name = "golfsimp-proxy"
+main = "overpass-proxy.js"
+compatibility_date = "2026-11-01"
+
+[vars]
+# Comma-separated origins allowed to use the proxy; empty allows any.
+ALLOWED_ORIGINS = "https://beastzone.github.io,http://localhost:8000"

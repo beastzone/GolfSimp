@@ -29,6 +29,7 @@
   }
 
   // ----------------------------------------------------------- settings
+  const DEFAULT_OVERPASS = S.settings.overpass.slice();
   function loadSettings() {
     try {
       const saved = JSON.parse(localStorage.getItem(LS_SETTINGS) || '{}');
@@ -37,6 +38,7 @@
       if (Array.isArray(saved.overpass) && (!saved.overpass.length || JSON.stringify(saved.overpass) === JSON.stringify(OLD))) delete saved.overpass;
       Object.assign(S.settings, saved);
     } catch (e) { /* ignore */ }
+    $('#set-proxy').value = S.settings.proxy || '';
     $('#set-overpass').value = S.settings.overpass.join('\n');
     $('#set-oga-on').checked = !!S.settings.ogaEnabled;
     $('#set-oga-base').value = S.settings.ogaBase;
@@ -44,10 +46,15 @@
   }
   function saveSettings() {
     S.settings.overpass = $('#set-overpass').value.split(/\s+/).filter(Boolean);
+    if (!S.settings.overpass.length) S.settings.overpass = DEFAULT_OVERPASS.slice();
+    S.settings.proxy = $('#set-proxy').value.trim();
     S.settings.ogaEnabled = $('#set-oga-on').checked;
     S.settings.ogaBase = $('#set-oga-base').value.trim() || 'https://api.opengolfapi.org';
     S.settings.ogaKey = $('#set-oga-key').value.trim();
-    localStorage.setItem(LS_SETTINGS, JSON.stringify(S.settings));
+    // Keep following the built-in server list unless it was edited.
+    const toSave = Object.assign({}, S.settings);
+    if (JSON.stringify(toSave.overpass) === JSON.stringify(DEFAULT_OVERPASS)) delete toSave.overpass;
+    localStorage.setItem(LS_SETTINGS, JSON.stringify(toSave));
     status('Settings saved');
   }
 
@@ -1148,6 +1155,24 @@
     $('#btn-export-json').onclick = () => state.course && download(slug() + '.golfsimp.json', new Blob([JSON.stringify(state.course)], { type: 'application/json' }));
     $('#btn-export-geojson').onclick = () => state.course && download(slug() + '.geojson', new Blob([JSON.stringify(S.toGeoJSON(state.course))], { type: 'application/geo+json' }));
     $('#btn-save-settings').onclick = saveSettings;
+    $('#btn-test-servers').onclick = async () => {
+      saveSettings();
+      const ul = $('#server-test');
+      ul.hidden = false;
+      ul.innerHTML = '';
+      const rows = {};
+      for (const url of [S.settings.proxy && S.settings.proxy.replace(/\/$/, '') + '/overpass', ...S.settings.overpass].filter(Boolean)) {
+        const li = document.createElement('li');
+        li.textContent = new URL(url).host + ': testing…';
+        ul.appendChild(li); rows[url] = li;
+      }
+      await S.testOverpass((r) => {
+        const li = rows[r.url];
+        li.className = r.ok ? 'ok' : 'bad';
+        li.textContent = new URL(r.url).host + ': ' + (r.ok ? 'OK, ' + (r.ms / 1000).toFixed(1) + ' s' : r.msg);
+      });
+    };
+    $('#btn-clear-cache').onclick = async () => { await S.clearCache(); status('Saved downloads cleared'); };
     $('#btn-oga-id').onclick = async () => {
       const id = $('#oga-id').value.trim();
       if (!id) return;

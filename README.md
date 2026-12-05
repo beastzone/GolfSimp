@@ -71,3 +71,22 @@ Every change can be undone with **Undo** or Ctrl/Cmd+Z.
 - `js/app.js` – UI, Leaflet map, tracing tools
 
 Data © OpenStreetMap contributors (ODbL). OpenGolfAPI data is ODbL (source=OpenGolf). Imagery © Esri, Maxar, Earthstar Geographics.
+
+## Speed
+
+Almost all waiting is on the free OpenStreetMap Overpass servers; drawing a course takes well under a second even on a phone. To keep that wait short:
+
+- Servers are asked in parallel: if the first hasn't answered within 5 s, the next is asked too, and the first good answer wins. Servers that hung or failed go to the back of the queue for 10 minutes.
+- Downloads are saved in the browser for 14 days, so reopening a course is instant. **Data sources → Clear saved downloads** empties that.
+- **Data sources → Test servers** shows which servers answer from your device, and how fast.
+
+### Optional Cloudflare Worker (`worker/`)
+
+`worker/overpass-proxy.js` is a small Cloudflare Worker that sits in front of the Overpass servers. It races them from Cloudflare's network, so browser cross-site (CORS) limits don't apply, and caches answers at the edge for 7 days. Then a course anyone has opened once loads almost instantly for everyone. It forwards only Overpass queries to a fixed list of servers, and only for the origins in `ALLOWED_ORIGINS`.
+
+```
+cd worker
+npx wrangler deploy
+```
+
+Paste the `https://golfsimp-proxy.<you>.workers.dev` URL into **Data sources → Speed-up proxy URL** and press **Save settings**. The free Workers plan is plenty.

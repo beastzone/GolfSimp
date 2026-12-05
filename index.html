@@ -94,8 +94,15 @@
 
         <details class="panel">
           <summary><h3>Data sources</h3></summary>
-          <label class="field">Overpass API endpoints (one per line)
-            <textarea id="set-overpass" rows="2"></textarea></label>
+          <label class="field">Speed-up proxy URL (optional, your Cloudflare Worker)
+            <input id="set-proxy" type="url" placeholder="https://golfsimp-proxy.example.workers.dev"></label>
+          <label class="field">Overpass API servers (one per line; asked in parallel if slow)
+            <textarea id="set-overpass" rows="4"></textarea></label>
+          <div class="row wrap">
+            <button class="btn" id="btn-test-servers">Test servers</button>
+            <button class="btn" id="btn-clear-cache">Clear saved downloads</button>
+          </div>
+          <ul class="server-test" id="server-test" hidden></ul>
           <label class="check"><input type="checkbox" id="set-oga-on"> Search OpenGolfAPI too (scorecards: par &amp; handicap)</label>
           <label class="field">OpenGolfAPI base URL<input id="set-oga-base" type="url"></label>
           <label class="field">OpenGolfAPI key (optional)<input id="set-oga-key" type="password" autocomplete="off"></label>

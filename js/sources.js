@@ -13,6 +13,7 @@
   const S = {};
 
   S.settings = {
+    proxy: '',
     overpass: [
       'https://overpass-api.de/api/interpreter',
       'https://overpass.private.coffee/api/interpreter',
@@ -256,22 +257,25 @@
   }
   const BUSY = /rate limited|timed out|busy|HTTP 50\d/;
 
-  async function overpassOnce(url, query) {
+  async function overpassOnce(url, query, signal, timeoutMs) {
     const host = new URL(url).host;
-    const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const timer = ctl && setTimeout(() => ctl.abort(), 120000);
+    const ctl = new AbortController();
+    const onAbort = () => ctl.abort();
+    if (signal) signal.addEventListener('abort', onAbort);
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; ctl.abort(); }, timeoutMs || S.settings.overpassTimeoutMs || 45000);
     let res, text;
     try {
       res = await fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: 'data=' + encodeURIComponent(query),
-        signal: ctl ? ctl.signal : undefined,
+        signal: ctl.signal,
       });
       text = await res.text();
     } catch (e) {
-      throw new Error(host + ': ' + (e.name === 'AbortError' ? 'timed out (server busy)' : 'unreachable'));
-    } finally { if (timer) clearTimeout(timer); }
+      throw new Error(host + ': ' + (timedOut ? 'timed out (server busy)' : e.name === 'AbortError' ? 'cancelled' : 'unreachable (blocked or offline)'));
+    } finally { clearTimeout(timer); if (signal) signal.removeEventListener('abort', onAbort); }
     let json = null;
     try { json = JSON.parse(text); } catch (e) { /* an error page */ }
     if (!res.ok || !json || !Array.isArray(json.elements)) {
@@ -284,23 +288,132 @@
     return json;
   }
 
-  async function overpass(query) {
-    const errs = [];
+  /** Servers to ask, best first: the user's own proxy (a Cloudflare Worker,
+   * see worker/) and then the public Overpass servers. */
+  function overpassServers() {
+    const list = [];
+    const px = (S.settings.proxy || '').trim().replace(/\/$/, '');
+    if (px) list.push(px + '/overpass');
+    return list.concat(S.settings.overpass);
+  }
+
+  // Ask the first server; if it has not answered within HEDGE_MS (or fails),
+  // also ask the next one, and so on. The first good answer wins and the
+  // others are cancelled. Slow public servers no longer hold everything up.
+  const HEDGE_MS = 5000;
+  // How each server behaved lately (this visit): fast ones are asked first,
+  // ones that hung or failed go to the back for 10 minutes.
+  const health = {};
+  const PENALTY_MS = 10 * 60 * 1000;
+  function ranked(servers) {
+    const now = Date.now();
+    const score = (url, i) => {
+      const h = health[url];
+      if (!h) return 3000 + i;                                  // untried: keep the given order
+      if (h.badUntil > now) return 1e9 + i;                     // failed recently
+      if (h.slowUntil > now) return 60000 + i;                  // hung while another answered
+      return h.ms + i;                                           // answered: by speed
+    };
+    return servers.map((u, i) => [u, score(u, i)]).sort((a, b) => a[1] - b[1]).map((a) => a[0]);
+  }
+  S.serverHealth = health;
+
+  function overpassRace(query) {
+    const servers = ranked(overpassServers());
+    return new Promise((resolve, reject) => {
+      const ctl = new AbortController();
+      const errs = [];
+      let started = 0, finished = 0, done = false, hedge = null;
+      const pending = new Set();
+      const launch = () => {
+        if (done || started >= servers.length) return;
+        const url = servers[started++];
+        clearTimeout(hedge);
+        hedge = setTimeout(launch, HEDGE_MS);
+        const t0 = Date.now();
+        pending.add(url);
+        overpassOnce(url, query, ctl.signal).then((json) => {
+          pending.delete(url);
+          health[url] = { ms: Date.now() - t0 };
+          if (done) return;
+          done = true; clearTimeout(hedge);
+          // Anything still running lost the race to this one.
+          pending.forEach((u) => { health[u] = Object.assign({}, health[u], { slowUntil: Date.now() + PENALTY_MS }); });
+          ctl.abort();
+          resolve(json);
+        }, (e) => {
+          pending.delete(url);
+          if (!/cancelled/.test(e.message)) health[url] = { badUntil: Date.now() + (/timed out|unreachable/.test(e.message) ? PENALTY_MS : 60000) };
+          errs.push(e.message);
+          finished++;
+          if (done) return;
+          if (started < servers.length) launch();
+          else if (finished === started) { done = true; clearTimeout(hedge); reject(errs); }
+        });
+      };
+      launch();
+    });
+  }
+
+  // ---- answers are kept in the browser's Cache Storage, so reopening a
+  // course (or the demo) is instant and spares the public servers.
+  const CACHE_NAME = 'golfsimp-overpass-v1';
+  const CACHE_DAYS = 14;
+  const cacheKey = (q) => 'https://golfsimp.cache/overpass/' + G.hash(q).toString(36) + '-' + q.length;
+  async function cacheGet(q) {
+    try {
+      if (!self.caches) return null;
+      const c = await caches.open(CACHE_NAME);
+      const r = await c.match(cacheKey(q));
+      if (!r) return null;
+      const age = Date.now() - +(r.headers.get('x-saved') || 0);
+      if (age > CACHE_DAYS * 864e5) { c.delete(cacheKey(q)); return null; }
+      return await r.json();
+    } catch (e) { return null; }
+  }
+  async function cachePut(q, json) {
+    try {
+      if (!self.caches) return;
+      const c = await caches.open(CACHE_NAME);
+      await c.put(cacheKey(q), new Response(JSON.stringify(json), { headers: { 'content-type': 'application/json', 'x-saved': String(Date.now()) } }));
+    } catch (e) { /* storage full or unavailable */ }
+  }
+  S.clearCache = async () => { try { if (self.caches) await caches.delete(CACHE_NAME); } catch (e) { /* ignore */ } };
+
+  async function overpass(query, opts) {
+    opts = opts || {};
+    if (!opts.fresh) { const hit = await cacheGet(query); if (hit) return hit; }
+    let errs = [];
+    const t0 = Date.now();
     for (let pass = 0; pass < 2; pass++) {
-      for (const url of S.settings.overpass) {
-        try { return await overpassOnce(url, query); } catch (e) { errs.push(e.message); }
-      }
-      // Only worth a second round if the servers were just busy.
-      if (!errs.length || !errs.every((m) => BUSY.test(m))) break;
-      await new Promise((r) => setTimeout(r, 4000));
+      try {
+        const json = await overpassRace(query);
+        if (json.elements.length || !opts.noCacheEmpty) cachePut(query, json);
+        return json;
+      } catch (e) { errs = errs.concat(e); }
+      // A second round only if every server was merely busy, and time allows.
+      if (!errs.every((m) => BUSY.test(m)) || Date.now() - t0 > 30000) break;
+      await new Promise((r) => setTimeout(r, 3000));
     }
     const uniq = [...new Set(errs)];
     console.warn('Overpass failed:', uniq.join('; '));
     const busy = uniq.every((m) => BUSY.test(m));
     throw Object.assign(new Error(busy
       ? "OpenStreetMap's servers are busy right now. Try again in a minute."
-      : "Couldn't reach OpenStreetMap's servers (" + uniq[0] + '). Try again in a minute.'), { overpassDown: true });
+      : "Couldn't reach OpenStreetMap's servers. Try again in a minute, or use Data sources → Test servers."), { overpassDown: true, details: uniq });
   }
+
+  /** Ask every server a tiny question; for the Test servers button. */
+  S.testOverpass = function (onEach) {
+    const q = '[out:json][timeout:10];node(1);out ids;';
+    return Promise.all(overpassServers().map(async (url) => {
+      const t = Date.now();
+      let r;
+      try { await overpassOnce(url, q, null, 15000); r = { url, ok: true, ms: Date.now() - t }; } catch (e) { r = { url, ok: false, ms: Date.now() - t, msg: e.message.replace(/^[^:]+: /, '') }; }
+      onEach && onEach(r);
+      return r;
+    }));
+  };
   S.overpass = overpass;
 
   /** Golf courses inside a lat/lon box: [{type,id,name,center:[lon,lat]}] */
@@ -336,7 +449,7 @@
   S.loadOsmCourse = async function (type, id, onStatus) {
     const t = { way: 'way', relation: 'rel', node: 'node', w: 'way', r: 'rel', n: 'node' }[type] || type;
     onStatus && onStatus('Fetching course outline from OpenStreetMap…');
-    const head = await overpass(`[out:json][timeout:60];${t}(${id});out geom;`);
+    const head = await overpass(`[out:json][timeout:30];${t}(${id});out geom;`);
     const el = head.elements[0];
     if (!el) throw new Error('OSM element not found');
     let b;
@@ -353,14 +466,14 @@
     }
     onStatus && onStatus('Fetching fairways, greens, bunkers and hazards…');
     const bbox = b.map((v) => v.toFixed(6)).join(',');
-    const q = `[out:json][timeout:90][bbox:${bbox}];
+    const q = `[out:json][timeout:45][bbox:${bbox}];
 (
   nwr[golf];
   nwr[natural~"^(water|wood|scrub|heath|grassland|sand|wetland|tree_row|tree|stone|rock)$"];
   nwr[landuse~"^(forest|meadow)$"];
   way[highway~"^(path|footway|track|service|cycleway|bridleway)$"];
   way[waterway];
-  nwr[building];
+  way[building][building!~"^(house|residential|detached|semidetached_house|terrace|apartments|garage|garages|shed|carport|roof)$"];
   nwr[leisure=miniature_golf];
   node[amenity=toilets];
 );

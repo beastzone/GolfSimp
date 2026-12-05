@@ -15,7 +15,7 @@
 html, body { height: 100%; margin: 0; }
 body {
   font-family: var(--font); color: var(--ink); background: var(--cream);
-  display: flex; flex-direction: column; min-height: 100vh;
+  display: flex; flex-direction: column; min-height: 100vh; min-height: 100dvh; height: 100dvh;
 }
 button, input, textarea { font: inherit; color: inherit; }
 a { color: var(--green); }
@@ -79,7 +79,11 @@ input[type=search], input[type=url], input[type=password], input:not([type]), te
 .tool.active { background: var(--green); color: #fff; border-color: var(--green); }
 .selection { margin: 8px 0; padding: 8px; background: #eef6ef; border-radius: 8px; font-size: 13px; }
 
-.map-wrap { flex: 1; position: relative; min-width: 0; }
+.map-wrap { flex: 1; position: relative; min-width: 0; z-index: 0; isolation: isolate; } /* keeps map controls under the header */
+.server-test { list-style: none; padding: 0; margin: 8px 0 0; font-size: 13px; }
+.server-test li { padding: 3px 0; }
+.server-test li.ok::before { content: "● "; color: #2f8a3e; }
+.server-test li.bad::before { content: "● "; color: #c0392b; }
 #map { position: absolute; inset: 0; background: #20301f; }
 #map.drawing { cursor: crosshair; }
 .map-fallback { position: absolute; inset: 0; display: grid; place-items: center; padding: 30px; text-align: center; color: var(--ink-2); }
